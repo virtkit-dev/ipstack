@@ -9,7 +9,7 @@ use atomic_waker::AtomicWaker;
 use etherparse::{IpNumber, Ipv4Header, Ipv6FlowLabel, TcpHeader, TcpOptionElement};
 use std::{
     future::Future,
-    io::ErrorKind::{BrokenPipe, ConnectionRefused, InvalidInput, UnexpectedEof},
+    io::ErrorKind::{BrokenPipe, ConnectionRefused, ConnectionReset, InvalidInput, UnexpectedEof},
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -127,6 +127,9 @@ type TcbPtr = std::sync::Arc<std::sync::Mutex<Tcb>>;
 /// This type represents a TCP connection and implements `AsyncRead` and `AsyncWrite`
 /// for bidirectional data transfer. It handles TCP state management, flow control,
 /// and retransmission automatically.
+///
+/// If the connection resets before the stack accepts the peer's FIN, reads deliver all acknowledged
+/// data before returning [`std::io::ErrorKind::ConnectionReset`].
 ///
 /// # Examples
 ///
@@ -330,7 +333,10 @@ impl AsyncRead for IpStackTcpStream {
 
         // Register before checking state so a concurrent close cannot miss this reader.
         self.read_notify.register(cx.waker());
-        let state = self.tcb.lock().unwrap().get_state();
+        let (state, aborted) = {
+            let tcb = self.tcb.lock().unwrap();
+            (tcb.get_state(), tcb.is_aborted())
+        };
         #[cfg(test)]
         tests::run_after_state_snapshot();
         if matches!(
@@ -352,6 +358,9 @@ impl AsyncRead for IpStackTcpStream {
             if state == TcpState::Closed {
                 self.shutdown.complete();
                 self.write_notify.wake();
+            }
+            if aborted {
+                return Poll::Ready(Err(std::io::Error::from(ConnectionReset)));
             }
             return Poll::Ready(Ok(()));
         }
@@ -770,9 +779,7 @@ async fn tcp_main_logic_loop(
                     // RFC 9293 §3.8.3: R2 transmissions of the same segment close the connection.
                     log::warn!("{network_tuple} segment reached R2 transmissions, closing session");
                     write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK | TcpFlags::RST, None, None)?;
-                    tcb.change_state(TcpState::Closed);
-                    tcb.clear_inflight_syn();
-                    tcb.clear_inflight_fin();
+                    tcb.abort();
                     drop(tcb);
                     shutdown.complete();
                     write_notify.wake();
@@ -852,9 +859,7 @@ async fn tcp_main_logic_loop(
         // and the receive window before resetting the connection.
         if flags.contains(TcpFlags::RST) {
             if incoming_seq == tcb.get_ack() {
-                tcb.clear_inflight_syn();
-                tcb.clear_inflight_fin();
-                tcb.change_state(TcpState::Closed);
+                tcb.abort();
                 drop(tcb);
                 write_notify.wake();
                 read_notify.wake();
@@ -1497,7 +1502,7 @@ mod tests {
     use crate::stream::tcb::{MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_UNACK, READ_BUFFER_SIZE, RTO};
     use rstest::rstest;
     use std::task::Waker;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const PEER: &str = "10.0.0.2:12345";
     const LOCAL: &str = "10.0.0.1:80";
@@ -1553,6 +1558,10 @@ mod tests {
         }
         let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
         (woken.clone(), Waker::from(Arc::new(Recording(woken))))
+    }
+
+    fn is_reset(result: Poll<std::io::Result<()>>) -> bool {
+        matches!(result, Poll::Ready(Err(e)) if e.kind() == ConnectionReset)
     }
 
     /// Takes the TCP header of a packet the stack wrote to the device.
@@ -1938,10 +1947,7 @@ mod tests {
         assert!(reader_woken.load(Ordering::SeqCst));
         assert!(writer_woken.load(Ordering::SeqCst));
         assert!(shutdown_woken.load(Ordering::SeqCst));
-        assert!(matches!(
-            Pin::new(&mut stream).poll_read(&mut read_cx, &mut read_buf),
-            Poll::Ready(Ok(()))
-        ));
+        assert!(is_reset(Pin::new(&mut stream).poll_read(&mut read_cx, &mut read_buf)));
         assert!(read_buf.filled().is_empty());
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut write_cx, b"hi"),
@@ -2579,10 +2585,7 @@ mod tests {
         assert_eq!(stream.tcb.lock().unwrap().get_state(), TcpState::Closed);
         assert!(reader_woken.load(std::sync::atomic::Ordering::SeqCst));
         assert!(writer_woken.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(matches!(
-            Pin::new(&mut stream).poll_read(&mut read_cx, &mut read_buf),
-            Poll::Ready(Ok(()))
-        ));
+        assert!(is_reset(Pin::new(&mut stream).poll_read(&mut read_cx, &mut read_buf)));
         assert!(read_buf.filled().is_empty());
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut write_cx, b"waiting"),
@@ -2779,10 +2782,7 @@ mod tests {
         assert_eq!(destroy_rx.try_recv(), Ok(()), "RST must notify the stack to clean up the session");
 
         let mut read = tokio::io::ReadBuf::new(&mut storage);
-        assert!(matches!(
-            Pin::new(&mut stream).poll_read(&mut read_cx, &mut read),
-            Poll::Ready(Ok(()))
-        ));
+        assert!(is_reset(Pin::new(&mut stream).poll_read(&mut read_cx, &mut read)));
         assert!(read.filled().is_empty());
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut write_cx, b"blocked"),
@@ -2791,9 +2791,26 @@ mod tests {
         assert!(matches!(Pin::new(&mut stream).poll_shutdown(&mut shutdown_cx), Poll::Ready(Ok(()))));
     }
 
+    /// A reset after the peer's FIN preserves EOF.
+    #[tokio::test(start_paused = true)]
+    async fn reset_after_the_peer_fin_still_reads_as_eof() {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        let peer = stream.stream_sender();
+        peer.send(peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::FIN, u16::MAX, b"bye"))
+            .unwrap();
+        peer.send(peer_segment(1005, local_seq, TcpFlags::RST | TcpFlags::ACK, u16::MAX, &[]))
+            .unwrap();
+        written(&mut up_rx).await;
+        assert_eq!(stream.tcb.lock().unwrap().get_state(), TcpState::Closed);
+
+        let mut output = Vec::new();
+        stream.read_to_end(&mut output).await.unwrap();
+        assert_eq!(output, b"bye");
+    }
+
     /// Closing on RST must not discard bytes already accepted for the application.
     #[tokio::test(start_paused = true)]
-    async fn reset_preserves_queued_data_before_eof() {
+    async fn reset_preserves_queued_data_before_the_error() {
         let (destroy_tx, mut destroy_rx) = tokio::sync::oneshot::channel();
         let (mut stream, mut up_rx, local_seq) = established_with_destroy(Some(destroy_tx)).await;
         stream
@@ -2815,9 +2832,12 @@ mod tests {
         loop {
             let mut storage = [0; 2];
             let mut read = tokio::io::ReadBuf::new(&mut storage);
-            assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut read), Poll::Ready(Ok(()))));
-            if read.filled().is_empty() {
-                break;
+            match Pin::new(&mut stream).poll_read(&mut cx, &mut read) {
+                Poll::Ready(Ok(())) => assert!(!read.filled().is_empty(), "a reset stream reported its end"),
+                result => {
+                    assert!(is_reset(result));
+                    break;
+                }
             }
             output.extend_from_slice(read.filled());
             assert!(output.len() <= 5);
@@ -2863,9 +2883,9 @@ mod tests {
                 woken.load(std::sync::atomic::Ordering::SeqCst),
                 "read missed RST during registration"
             );
-            assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut read), Poll::Ready(Ok(()))));
+            assert!(is_reset(Pin::new(&mut stream).poll_read(&mut cx, &mut read)));
         } else {
-            assert!(matches!(result, Poll::Ready(Ok(()))));
+            assert!(is_reset(result));
         }
         assert!(read.filled().is_empty());
     }

@@ -81,6 +81,8 @@ pub(crate) struct Tcb {
     unordered_packets: BTreeMap<SeqNum, Vec<u8>>,
     unordered_fin_seq: Option<SeqNum>,
     received: VecDeque<u8>,
+    /// A reset before the peer's FIN makes reads fail after the acknowledged data runs out.
+    aborted: bool,
     duplicate_ack_count: usize,
     duplicate_ack_count_helper: SeqNum,
     max_unacked_bytes: u32,
@@ -153,6 +155,7 @@ impl Tcb {
             unordered_packets: BTreeMap::new(),
             unordered_fin_seq: None,
             received: VecDeque::new(),
+            aborted: false,
             duplicate_ack_count: 0,
             duplicate_ack_count_helper: seq.into(),
             max_unacked_bytes,
@@ -394,6 +397,20 @@ impl Tcb {
     }
     pub(super) fn get_state(&self) -> TcpState {
         self.state
+    }
+    /// Closes the connection after a local or remote reset or after retries run out. Preserve EOF
+    /// if the stack already accepted the peer's FIN.
+    pub(super) fn abort(&mut self) {
+        self.aborted = matches!(
+            self.state,
+            TcpState::Listen | TcpState::SynReceived | TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+        ) || self.aborted;
+        self.clear_inflight_syn();
+        self.clear_inflight_fin();
+        self.change_state(TcpState::Closed);
+    }
+    pub(super) fn is_aborted(&self) -> bool {
+        self.aborted
     }
     fn honoured_window(&self, tcp_header: &TcpHeader) -> u32 {
         // RFC 7323 §2.3: SND.WND = SEG.WND << Snd.Wind.Shift, except on a segment carrying SYN,
