@@ -861,7 +861,11 @@ async fn tcp_main_logic_loop(
                 if packets_exhausted || syn_exhausted || fin_exhausted || probe_exhausted {
                     // RFC 9293 §3.8.3: R2 transmissions of the same segment close the connection.
                     log::warn!("{network_tuple} segment reached R2 transmissions, closing session");
-                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK | TcpFlags::RST, None, None)?;
+                    // A peer missing data can challenge an in-window RST beyond its last ACK (RFC
+                    // 5961 §3.2). In SYN-RECEIVED, a peer that received the SYN-ACK expects the
+                    // next sequence number.
+                    let seq = (state != TcpState::SynReceived).then(|| tcb.get_last_received_ack());
+                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK | TcpFlags::RST, seq, None)?;
                     tcb.abort();
                     drop(tcb);
                     shutdown.complete();
@@ -2273,6 +2277,7 @@ mod tests {
 
         let reset = advance(Duration::from_millis(1), &mut up_rx).await.expect("expected RST at R2");
         assert!(tcp_header_of(&reset).rst);
+        assert_eq!(tcp_header_of(&reset).sequence_number, initial_hdr.sequence_number + 1);
         assert!(up_rx.try_recv().is_err());
         assert!((tokio::time::Instant::now() - opened).as_secs() > 100);
         assert_eq!(stream.tcb.lock().unwrap().get_state(), TcpState::Closed);
@@ -2979,7 +2984,7 @@ mod tests {
     /// after the last retransmission and past the 100 seconds SHLD-11 asks for.
     #[tokio::test(start_paused = true)]
     async fn unacknowledged_segment_closes_the_connection_at_r2() {
-        let (mut stream, mut up_rx, _) = established().await;
+        let (mut stream, mut up_rx, local_seq) = established().await;
         let opened = tokio::time::Instant::now();
         let just_before = |seconds: u64| Duration::from_secs(seconds) - Duration::from_millis(1);
 
@@ -3009,6 +3014,7 @@ mod tests {
 
         let reset = advance(Duration::from_millis(1), &mut up_rx).await.expect("no reset");
         assert!(tcp_header_of(&reset).rst);
+        assert_eq!(tcp_header_of(&reset).sequence_number, local_seq);
         assert!(up_rx.try_recv().is_err());
 
         assert!((tokio::time::Instant::now() - opened).as_secs() > 100);
