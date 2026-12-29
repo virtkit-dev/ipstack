@@ -97,6 +97,8 @@ pub(crate) struct Tcb {
     max_count_for_dup_ack: usize,
     rto: Rto,
     max_retransmit_count: usize,
+    /// Tracks recovery until the peer acknowledges all data outstanding at the timeout.
+    loss_recovery: Option<LossRecovery>,
     /// A timestamp offer in the peer's SYN enables timestamps in both directions.
     timestamps: Option<Timestamps>,
 }
@@ -168,6 +170,7 @@ impl Tcb {
             max_count_for_dup_ack,
             rto: Rto::new(rto),
             max_retransmit_count,
+            loss_recovery: None,
             timestamps: None,
         }
     }
@@ -231,6 +234,11 @@ impl Tcb {
         // The MSS counts the payload and the TCP options of a segment, but not the 20-byte base header.
         let mss = (self.peer_mss as usize).saturating_sub(tcp_header_size.saturating_sub(20));
         send_window.min(mtu.saturating_sub(ip_header_size + tcp_header_size)).min(mss)
+    }
+
+    /// Estimates a full payload from the peer's MSS and the MTU minus 40 bytes of base headers.
+    fn full_segment_len(&self) -> usize {
+        self.peer_mss.min(self.mtu.saturating_sub(40)) as usize
     }
 
     pub(super) fn update_duplicate_ack_count(&mut self, tcp_header: &TcpHeader, payload: &[u8]) {
@@ -637,11 +645,10 @@ impl Tcb {
 
     /// Retires acknowledged data. `echo` is the ACK's TSecr.
     pub(crate) fn acknowledge(&mut self, ack: SeqNum, echo: Option<u32>) {
-        match self.inflight_packets.first_key_value() {
-            None => return,
-            Some((&seq, _)) if ack <= seq => return,
-            _ => {}
-        }
+        let acknowledged = match self.inflight_packets.first_key_value() {
+            Some((&seq, _)) if seq < ack => ack.distance(seq) as usize,
+            _ => return,
+        };
         let sample = match &self.timestamps {
             Some(timestamps) => echo.and_then(|tsecr| timestamps.round_trip(tsecr)),
             None => self.round_trip(ack),
@@ -664,6 +671,14 @@ impl Tcb {
             }
         }
         self.inflight_packets.retain(|_, p| ack < p.seq + p.payload.len() as u32);
+        if let Some(recovery) = self.loss_recovery.as_mut() {
+            // In slow start, each newly acknowledged byte adds a byte to the window. A full window
+            // of ACKs doubles it (RFC 5681 §3.1).
+            recovery.window += acknowledged;
+            if ack >= recovery.end {
+                self.loss_recovery = None;
+            }
+        }
         if let Some(head) = self.inflight_packets.values_mut().next() {
             // RFC 6298 §5.3: restart the retransmission timer when an ACK acknowledges new data.
             head.send_time = tokio::time::Instant::now();
@@ -673,7 +688,7 @@ impl Tcb {
     /// Samples the oldest segment once `ack` covers it in full. Skip the entire sample if the ACK
     /// covers retransmitted data because either copy could have prompted it (RFC 6298 §3).
     fn round_trip(&self, ack: SeqNum) -> Option<Duration> {
-        if self.inflight_packets.values().any(|p| p.seq < ack && p.retransmitted) {
+        if self.inflight_packets.values().take_while(|p| p.seq < ack).any(|p| p.retransmitted) {
             return None;
         }
         let (_, oldest) = self.inflight_packets.first_key_value()?;
@@ -683,9 +698,39 @@ impl Tcb {
     /// Returns the segment at `seq` for retransmission before its timer expires.
     pub(crate) fn take_fast_retransmit(&mut self, seq: SeqNum) -> Option<InflightPacket> {
         let packet = self.inflight_packets.get_mut(&seq)?;
+        if packet.resent {
+            return None;
+        }
         packet.retransmit_count += 1;
         packet.retransmitted = true;
+        packet.resent = true;
         Some(packet.clone())
+    }
+
+    /// Returns lost segments oldest first, up to the recovery limit and the right edge of the
+    /// peer's window.
+    pub(crate) fn take_lost_segments(&mut self) -> Vec<InflightPacket> {
+        let Some(recovery) = &self.loss_recovery else {
+            return Vec::new();
+        };
+        let Some((&oldest, _)) = self.inflight_packets.first_key_value() else {
+            return Vec::new();
+        };
+        let window_end = oldest + self.send_window;
+        let on_the_wire = self.inflight_packets.values().filter(|p| !p.lost || p.resent);
+        let mut pipe: usize = on_the_wire.map(|p| p.payload.len()).sum();
+        let mut segments = Vec::new();
+        for packet in self.inflight_packets.values_mut().filter(|p| p.lost && !p.resent) {
+            pipe += packet.payload.len();
+            if pipe > recovery.window || packet.seq + packet.payload.len() as u32 > window_end {
+                break;
+            }
+            packet.retransmitted = true;
+            packet.resent = true;
+            packet.send_time = tokio::time::Instant::now();
+            segments.push(packet.clone());
+        }
+        segments
     }
 
     pub(crate) fn arm_inflight_syn(&mut self, seq: SeqNum) {
@@ -905,6 +950,18 @@ impl Tcb {
         }
         packet.send_time = tokio::time::Instant::now(); // restart the timer, per RFC 6298 §5.6
         let packet = packet.clone();
+        if self.send_window > 0 {
+            // Treat the whole flight as lost on timeout. Retransmit the oldest segment first and
+            // let its ACK start recovery of the rest.
+            for other in self.inflight_packets.values_mut() {
+                other.lost = true;
+                other.resent = other.seq == packet.seq;
+            }
+            self.loss_recovery = Some(LossRecovery {
+                end: self.seq,
+                window: packet.payload.len().max(self.full_segment_len()),
+            });
+        }
         self.rto.back_off(); // back off the timer, per RFC 6298 §5.5
         (Some(packet), false)
     }
@@ -993,6 +1050,16 @@ impl Timestamps {
     }
 }
 
+/// Slow start after a retransmission timeout (RFC 5681 §3.1).
+#[derive(Debug, Clone)]
+struct LossRecovery {
+    /// Sequence number just past the data in flight at timeout.
+    end: SeqNum,
+    /// Start with room for one full segment or the retransmitted payload, whichever is larger. Grow
+    /// the window by the number of bytes acknowledged.
+    window: usize,
+}
+
 /// Minimum duration of an RTT sample.
 const CLOCK_GRANULARITY: Duration = Duration::from_millis(1);
 
@@ -1078,6 +1145,9 @@ pub struct InflightPacket {
     sent_at: tokio::time::Instant,
     /// An ACK alone cannot identify which transmission it covers.
     retransmitted: bool,
+    lost: bool,
+    /// Already retransmitted. A further loss must wait for the timer.
+    resent: bool,
     pub retransmit_count: usize,
     unanswered_probes: usize,
     window_opened: bool,
@@ -1093,6 +1163,8 @@ impl InflightPacket {
             send_time: now,
             sent_at: now,
             retransmitted: false,
+            lost: false,
+            resent: false,
             retransmit_count: 0,
             unanswered_probes: 0,
             window_opened: false,

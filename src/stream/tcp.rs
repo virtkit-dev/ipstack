@@ -1299,6 +1299,19 @@ async fn tcp_main_logic_loop(
                 )?;
             }
         }
+        for packet in tcb.take_lost_segments() {
+            log::debug!("{network_tuple} {state:?}: retransmitting lost segment, seq = {}", packet.seq);
+            let flags = TcpFlags::ACK | TcpFlags::PSH;
+            write_packet_to_device(
+                &up_packet_sender,
+                network_tuple,
+                &tcb,
+                None,
+                flags,
+                Some(packet.seq),
+                Some(packet.payload),
+            )?;
+        }
         // ACKs with or without data can retire the last outstanding bytes. The
         // shutdown waiter may belong to a different task than the writer.
         if flags.contains(TcpFlags::ACK)
@@ -2885,9 +2898,12 @@ mod tests {
         assert_eq!(tcp_header_of(&sent[0]).sequence_number, local_seq);
         assert_eq!(sent[0].payload.as_deref(), Some(&b"first"[..]));
 
-        // ACKing "first" leaves "second" with a restarted 4s timer (Karn's algorithm keeps RTO=4s).
+        // ACKing "first" triggers a retransmission of "second" and restarts its timer. Karn's
+        // algorithm keeps the timeout at 4 seconds.
         stream.stream_sender().send(peer_ack(1001, local_seq + 5)).unwrap();
-        assert!(written(&mut up_rx).await.is_empty());
+        let sent = written(&mut up_rx).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(tcp_header_of(&sent[0]).sequence_number, local_seq + 5);
         assert!(
             advance(Duration::from_secs(4) - Duration::from_millis(1), &mut up_rx)
                 .await
@@ -2898,6 +2914,31 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(tcp_header_of(&sent[0]).sequence_number, local_seq + 5);
         assert_eq!(sent[0].payload.as_deref(), Some(&b"second"[..]));
+    }
+
+    /// A suspended peer can miss a whole flight. Each full round of ACKs doubles the recovery
+    /// window until the last three segments fit.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_flight_is_resent_in_slow_start() {
+        let (mut stream, _, mut up_rx, local_seq) = established_offering(&[TcpOptionElement::MaximumSegmentSize(1000)], &[]).await;
+        stream.write_all(&[7; 10_000]).await.unwrap();
+        assert_eq!(written(&mut up_rx).await.len(), 10);
+
+        tokio::time::advance(RTO).await;
+        let mut resent = written(&mut up_rx).await;
+        let (mut rounds, mut next) = (Vec::new(), local_seq);
+        while !resent.is_empty() {
+            rounds.push(resent.len());
+            for packet in &resent {
+                assert_eq!(tcp_header_of(packet).sequence_number, next);
+                next += packet.payload.as_ref().unwrap().len() as u32;
+            }
+            stream.stream_sender().send(peer_ack(1001, next)).unwrap();
+            resent = written(&mut up_rx).await;
+        }
+        assert_eq!(rounds, [1, 2, 4, 3]);
+        assert_eq!(next, local_seq + 10_000);
+        assert!(stream.tcb.lock().unwrap().is_inflight_queue_empty());
     }
 
     /// RFC 5681 §2 / §3.2 & Karn's algorithm: data segments, window updates, and keepalives are not
