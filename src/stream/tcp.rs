@@ -247,6 +247,9 @@ impl IpStackTcpStream {
         if let Some(mss) = offered.max_segment_size {
             tcb.set_peer_mss(mss);
         }
+        if let Some((tsval, _)) = offered.timestamp {
+            tcb.accept_timestamps(tsval);
+        }
 
         let (stream_sender, stream_receiver) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
         let data_channel_len = config.read_buffer_size.div_ceil(READ_CHUNK).max(1);
@@ -490,6 +493,8 @@ impl AsyncWrite for IpStackTcpStream {
 struct PeerOptions {
     max_segment_size: Option<u16>,
     window_scale: Option<u8>,
+    /// TSval and TSecr.
+    timestamp: Option<(u32, u32)>,
 }
 
 impl PeerOptions {
@@ -509,7 +514,11 @@ impl PeerOptions {
                     parsed.window_scale = Some(*shift);
                     3
                 }
-                [2 | 3, ..] => break,
+                [8, 10, a, b, c, d, e, f, g, h, ..] => {
+                    parsed.timestamp = Some((u32::from_be_bytes([*a, *b, *c, *d]), u32::from_be_bytes([*e, *f, *g, *h])));
+                    10
+                }
+                [2 | 3 | 8, ..] => break,
                 [_, length, ..] if (2..=options.len()).contains(&(*length as usize)) => *length as usize,
                 _ => break,
             };
@@ -903,6 +912,8 @@ async fn tcp_main_logic_loop(
         let incoming_ack: SeqNum = tcp_header.acknowledgment_number.into();
         let incoming_seq: SeqNum = tcp_header.sequence_number.into();
 
+        let incoming_options = PeerOptions::parse(tcp_header.options.as_slice());
+
         let mut tcb = tcb.lock().unwrap();
 
         let state = tcb.get_state();
@@ -949,6 +960,9 @@ async fn tcp_main_logic_loop(
                 && let Some(syn_seq) = tcb.inflight_syn_seq()
             {
                 log::trace!("{network_tuple} {state:?}: retransmitted SYN received, resending SYN|ACK seq = {syn_seq}");
+                if let Some((tsval, _)) = incoming_options.timestamp {
+                    tcb.record_timestamp(incoming_seq, tsval);
+                }
                 write_packet_to_device(
                     &up_packet_sender,
                     network_tuple,
@@ -962,6 +976,21 @@ async fn tcp_main_logic_loop(
                 log::trace!("{network_tuple} {state:?}: ignoring unexpected SYN seq = {incoming_seq}");
             }
             continue;
+        }
+
+        // RST and retransmitted SYN handling precede this check. Drop other segments silently if
+        // the negotiated timestamp is missing. ACK and discard old duplicates (RFC 7323 §3.2 and
+        // §5.3).
+        if tcb.has_timestamps() {
+            let Some((tsval, _)) = incoming_options.timestamp else {
+                log::debug!("{network_tuple} {state:?}: dropping segment with no timestamp, seq = {incoming_seq}");
+                continue;
+            };
+            if tcb.is_old_duplicate(tsval) {
+                log::debug!("{network_tuple} {state:?}: sending ACK for old duplicate, seq = {incoming_seq}");
+                write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, None, None)?;
+                continue;
+            }
         }
 
         // RFC 9293 §3.10.7.4 Step 1: check sequence number against the receive window.
@@ -1039,11 +1068,14 @@ async fn tcp_main_logic_loop(
             continue;
         }
 
+        if let Some((tsval, _)) = incoming_options.timestamp {
+            tcb.record_timestamp(incoming_seq, tsval);
+        }
         let is_old_ack = incoming_ack < tcb.get_last_received_ack();
         if !is_old_ack {
             tcb.update_duplicate_ack_count(tcp_header, &payload);
             if incoming_ack > tcb.get_last_received_ack() {
-                tcb.update_inflight_packet_queue(incoming_ack);
+                tcb.acknowledge(incoming_ack, incoming_options.timestamp.map(|(_, tsecr)| tsecr));
             }
         }
 
@@ -1447,6 +1479,10 @@ pub(crate) fn write_packet_to_device(
     {
         tcp_options.push(TcpOptionElement::WindowScale(shift));
     }
+    // Include negotiated timestamps on every outgoing segment (RFC 7323 §3.2).
+    if let Some((tsval, tsecr)) = tcb.timestamp_to_send() {
+        tcp_options.push(TcpOptionElement::Timestamp(tsval, tsecr));
+    }
     let calc = |ip_header_len: usize, tcp_header_len: usize| tcb.calculate_payload_max_len(ip_header_len, tcp_header_len);
     let packet = create_raw_packet(
         src,
@@ -1543,6 +1579,7 @@ pub(crate) fn create_raw_packet(
 mod tests {
     use super::*;
     use crate::stream::tcb::{MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_UNACK, READ_BUFFER_SIZE, RTO};
+    use etherparse::TcpOptionElement::Timestamp;
     use rstest::rstest;
     use std::{pin::Pin, task::Waker};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1704,6 +1741,14 @@ mod tests {
         assert_eq!((parsed.max_segment_size, parsed.window_scale), (mss, window_scale));
     }
 
+    #[rstest]
+    #[case::read(&[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2], Some((1, 2)))]
+    #[case::wrong_length(&[8, 9, 0, 0, 0, 1, 0, 0, 0, 2, 0], None)]
+    #[case::cut_short(&[8, 10, 0, 0, 0, 1], None)]
+    fn peer_timestamps_are_read_within_their_bounds(#[case] options: &[u8], #[case] timestamp: Option<(u32, u32)>) {
+        assert_eq!(PeerOptions::parse(options).timestamp, timestamp);
+    }
+
     #[tokio::test]
     async fn mtu_larger_than_read_buffer_keeps_initial_window_open() {
         let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
@@ -1777,6 +1822,32 @@ mod tests {
         create_raw_packet(src, dst, |_, _| usize::MAX, flags, TTL, seq, ack, window, payload.to_vec(), &[]).unwrap()
     }
 
+    /// A segment from the peer with a window of 65535 and `options`.
+    fn peer_segment_with(seq: u32, ack: u32, flags: TcpFlags, payload: &[u8], options: &[TcpOptionElement]) -> NetworkPacket {
+        let (src, dst) = (PEER.parse().unwrap(), LOCAL.parse().unwrap());
+        let payload = payload.to_vec();
+        create_raw_packet(src, dst, |_, _| usize::MAX, flags, TTL, seq, ack, u16::MAX, payload, options).unwrap()
+    }
+
+    /// Opens a connection whose SYN carries `syn_options` and acknowledges the SYN-ACK with `ack_options`.
+    async fn established_offering(
+        syn_options: &[TcpOptionElement],
+        ack_options: &[TcpOptionElement],
+    ) -> (IpStackTcpStream, TcpHeader, PacketReceiver, u32) {
+        let (stream, syn_ack, mut up_rx) = open(u16::MAX, syn_options).await;
+        let local_seq = syn_ack.sequence_number + 1;
+        let ack = peer_segment_with(1001, local_seq, TcpFlags::ACK, &[], ack_options);
+        stream.stream_sender().send(ack).unwrap();
+        written(&mut up_rx).await;
+        assert_eq!(stream.tcb.lock().unwrap().get_state(), TcpState::Established);
+        (stream, syn_ack, up_rx, local_seq)
+    }
+
+    /// TSval and TSecr of a packet the stack wrote.
+    fn timestamp_of(packet: &NetworkPacket) -> Option<(u32, u32)> {
+        PeerOptions::parse(tcp_header_of(packet).options.as_slice()).timestamp
+    }
+
     /// Drains what the stack wrote to the device so far.
     async fn written(up_rx: &mut PacketReceiver) -> Vec<NetworkPacket> {
         tokio::task::yield_now().await;
@@ -1803,6 +1874,83 @@ mod tests {
         tokio::time::advance(by).await;
         tokio::task::yield_now().await;
         up_rx.try_recv().ok()
+    }
+
+    // --- Timestamps ---
+
+    /// RFC 7323 §3.2: from the SYN-ACK to the FIN, every segment carries this side's clock and
+    /// echoes the peer's.
+    #[tokio::test(start_paused = true)]
+    async fn negotiated_timestamps_ride_on_every_segment() {
+        let (mut stream, syn_ack, mut up_rx, local_seq) = established_offering(&[Timestamp(100, 0)], &[Timestamp(101, 0)]).await;
+        let (clock, echo) = PeerOptions::parse(syn_ack.options.as_slice()).timestamp.unwrap();
+        assert_eq!(echo, 100);
+
+        tokio::time::advance(Duration::from_millis(5)).await;
+        stream.write_all(b"data").await.unwrap();
+        let data = written(&mut up_rx).await;
+        assert_eq!(timestamp_of(&data[0]), Some((clock.wrapping_add(5), 101)));
+
+        let ack = peer_segment_with(1001, local_seq + 4, TcpFlags::ACK, &[], &[Timestamp(102, clock.wrapping_add(5))]);
+        stream.stream_sender().send(ack).unwrap();
+        written(&mut up_rx).await;
+        let (_, waker) = recording_waker();
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut Context::from_waker(&waker)).is_pending());
+        let fin = written(&mut up_rx).await;
+        assert!(tcp_header_of(&fin[0]).fin);
+        assert_eq!(timestamp_of(&fin[0]), Some((clock.wrapping_add(5), 102)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timestamps_are_not_sent_unless_offered() {
+        let (mut stream, syn_ack, mut up_rx, _) = established_offering(&[], &[Timestamp(1, 1)]).await;
+        assert_eq!(PeerOptions::parse(syn_ack.options.as_slice()).timestamp, None);
+        stream.write_all(b"data").await.unwrap();
+        assert_eq!(timestamp_of(&written(&mut up_rx).await[0]), None);
+    }
+
+    /// After sequence numbers wrap, the timestamp identifies an old duplicate inside the receive
+    /// window (RFC 7323 §5.3).
+    #[tokio::test(start_paused = true)]
+    async fn an_old_duplicate_is_acknowledged_and_dropped() {
+        let (mut stream, _, mut up_rx, local_seq) = established_offering(&[Timestamp(100, 0)], &[Timestamp(100, 0)]).await;
+        let peer = stream.stream_sender();
+        let flags = TcpFlags::ACK | TcpFlags::PSH;
+        peer.send(peer_segment_with(1001, local_seq, flags, b"old", &[Timestamp(99, 0)]))
+            .unwrap();
+        assert_eq!(acks(&mut up_rx).await, [1001]);
+
+        peer.send(peer_segment_with(1001, local_seq, flags, b"new", &[Timestamp(100, 0)]))
+            .unwrap();
+        assert_eq!(acks(&mut up_rx).await, [1004]);
+        let mut received = [0; 3];
+        stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"new");
+    }
+
+    /// Without the negotiated timestamp, data could be an old duplicate. Drop it without updating
+    /// the send window. A reset needs no timestamp.
+    #[tokio::test(start_paused = true)]
+    async fn a_segment_without_a_timestamp_is_dropped_unless_it_is_a_reset() {
+        let (stream, _, mut up_rx, local_seq) = established_offering(&[Timestamp(100, 0)], &[Timestamp(100, 0)]).await;
+        let peer = stream.stream_sender();
+        peer.send(peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::PSH, 0, b"data"))
+            .unwrap();
+        assert!(written(&mut up_rx).await.is_empty());
+        assert_ne!(stream.tcb.lock().unwrap().get_send_window(), 0);
+
+        peer.send(peer_segment(1001, local_seq, TcpFlags::RST, 0, &[])).unwrap();
+        written(&mut up_rx).await;
+        assert_eq!(stream.tcb.lock().unwrap().get_state(), TcpState::Closed);
+    }
+
+    /// Timestamp options reduce the payload so the segment fits both the MTU and the peer's MSS.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_segment_with_timestamps_fits_the_link() {
+        let offer = [TcpOptionElement::MaximumSegmentSize(1460), Timestamp(100, 0)];
+        let (mut stream, _, mut up_rx, _) = established_offering(&offer, &[Timestamp(100, 0)]).await;
+        assert_eq!(stream.write(&[7; 3000]).await.unwrap(), 1448);
+        assert_eq!(written(&mut up_rx).await[0].to_bytes().unwrap().len(), 1500);
     }
 
     // --- Handshake & initial write tests ---

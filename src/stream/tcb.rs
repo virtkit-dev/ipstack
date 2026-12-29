@@ -97,6 +97,8 @@ pub(crate) struct Tcb {
     max_count_for_dup_ack: usize,
     rto: Rto,
     max_retransmit_count: usize,
+    /// A timestamp offer in the peer's SYN enables timestamps in both directions.
+    timestamps: Option<Timestamps>,
 }
 
 impl Tcb {
@@ -166,6 +168,7 @@ impl Tcb {
             max_count_for_dup_ack,
             rto: Rto::new(rto),
             max_retransmit_count,
+            timestamps: None,
         }
     }
 
@@ -182,6 +185,46 @@ impl Tcb {
         self.rto.max = max.max(self.rto.current);
         self.rto.min = min.clamp(CLOCK_GRANULARITY, self.rto.max);
     }
+    /// Initializes the timestamp echo from the peer's SYN (`tsval`).
+    pub(super) fn accept_timestamps(&mut self, tsval: u32) {
+        let now = tokio::time::Instant::now();
+        self.timestamps = Some(Timestamps {
+            start: now,
+            offset: rand::RngExt::random::<u32>(&mut rand::rng()),
+            recent: tsval,
+            recent_at: now,
+        });
+    }
+
+    pub(super) fn has_timestamps(&self) -> bool {
+        self.timestamps.is_some()
+    }
+
+    /// TSval and TSecr of a segment sent now.
+    pub(super) fn timestamp_to_send(&self) -> Option<(u32, u32)> {
+        self.timestamps.as_ref().map(|ts| (ts.now(), ts.recent))
+    }
+
+    /// An older TSval can expose a duplicate after sequence numbers wrap into the receive window.
+    /// Ignore expired references (RFC 7323 §5.3).
+    pub(super) fn is_old_duplicate(&self, tsval: u32) -> bool {
+        self.timestamps.as_ref().is_some_and(|ts| ts.is_older(tsval) && !ts.is_expired())
+    }
+
+    /// Immediate ACKs for received data let us use RCV.NXT as Last.ACK.sent (RFC 7323 §4.3). Skip
+    /// timestamps beyond a gap because the ACK stops at the gap and would echo a segment it does
+    /// not cover.
+    pub(super) fn record_timestamp(&mut self, seq: SeqNum, tsval: u32) {
+        let ack = self.ack;
+        if let Some(ts) = self.timestamps.as_mut()
+            && seq <= ack
+            && (!ts.is_older(tsval) || ts.is_expired())
+        {
+            ts.recent = tsval;
+            ts.recent_at = tokio::time::Instant::now();
+        }
+    }
+
     pub fn calculate_payload_max_len(&self, ip_header_size: usize, tcp_header_size: usize) -> usize {
         let send_window = self.get_send_window() as usize;
         let mtu = self.get_mtu() as usize;
@@ -587,13 +630,23 @@ impl Tcb {
         self.last_received_ack = ack;
     }
 
+    #[cfg(test)]
     pub(crate) fn update_inflight_packet_queue(&mut self, ack: SeqNum) {
+        self.acknowledge(ack, None);
+    }
+
+    /// Retires acknowledged data. `echo` is the ACK's TSecr.
+    pub(crate) fn acknowledge(&mut self, ack: SeqNum, echo: Option<u32>) {
         match self.inflight_packets.first_key_value() {
             None => return,
             Some((&seq, _)) if ack <= seq => return,
             _ => {}
         }
-        if let Some(sample) = self.round_trip(ack) {
+        let sample = match &self.timestamps {
+            Some(timestamps) => echo.and_then(|tsecr| timestamps.round_trip(tsecr)),
+            None => self.round_trip(ack),
+        };
+        if let Some(sample) = sample {
             self.rto.sample(sample);
         }
         if let Some(seq) = self
@@ -901,6 +954,43 @@ fn advance_r2_or_probe(
         *unanswered_probes += 1;
     }
     false
+}
+
+/// Expire TS.Recent after 24 days, before a 32-bit millisecond clock can appear to run backward at
+/// 24.8 days (RFC 7323 §5.5).
+const TIMESTAMP_LIFETIME: Duration = Duration::from_secs(24 * 24 * 60 * 60);
+
+/// Timestamp state negotiated in the SYN (RFC 7323 §3).
+#[derive(Debug, Clone)]
+struct Timestamps {
+    /// The local millisecond clock starts here with a random `offset` to hide the host's clock
+    /// origin.
+    start: tokio::time::Instant,
+    offset: u32,
+    /// TS.Recent: the peer's timestamp to echo, and when it was taken.
+    recent: u32,
+    recent_at: tokio::time::Instant,
+}
+
+impl Timestamps {
+    fn now(&self) -> u32 {
+        self.offset.wrapping_add(self.start.elapsed().as_millis() as u32)
+    }
+
+    fn is_older(&self, tsval: u32) -> bool {
+        (tsval.wrapping_sub(self.recent) as i32) < 0
+    }
+
+    fn is_expired(&self) -> bool {
+        self.recent_at.elapsed() >= TIMESTAMP_LIFETIME
+    }
+
+    /// The echoed timestamp identifies the transmission even after a retry. Ignore echoes ahead of
+    /// the local clock.
+    fn round_trip(&self, tsecr: u32) -> Option<Duration> {
+        let elapsed = self.now().wrapping_sub(tsecr) as i32;
+        (elapsed >= 0).then(|| Duration::from_millis(elapsed as u64))
+    }
 }
 
 /// Minimum duration of an RTT sample.
@@ -1310,6 +1400,70 @@ mod tests {
         assert_eq!(tcb.rto.current, RTO, "a fast retransmit is no timeout");
         tcb.update_inflight_packet_queue(tcb.get_seq());
         assert_eq!(tcb.rto.srtt, None);
+    }
+
+    /// The echo distinguishes the retransmission from the original, so the RTT sample ends backoff
+    /// (RFC 7323 §4.1).
+    #[tokio::test(start_paused = true)]
+    async fn an_echo_measures_a_retransmitted_segment() {
+        let mut tcb = default_tcb(SeqNum(1000));
+        tcb.accept_timestamps(1);
+        tcb.add_inflight_packet(vec![1; 500]).unwrap();
+        tokio::time::advance(RTO).await;
+        assert!(tcb.collect_timed_out_inflight_packet().0.is_some());
+        let (resent_at, _) = tcb.timestamp_to_send().unwrap();
+        tokio::time::advance(Duration::from_millis(40)).await;
+        tcb.acknowledge(tcb.get_seq(), Some(resent_at));
+        assert_eq!(tcb.rto.srtt, Some(Duration::from_millis(40)));
+        assert_eq!(tcb.rto.current, MIN_RTO);
+    }
+
+    /// The clock wraps, and an echo it has not reached yet measures nothing.
+    #[rstest]
+    #[case::wrapped(u32::MAX - 19, Some(u32::MAX - 19), Some(40))]
+    #[case::zero(0, Some(0), Some(40))]
+    #[case::from_ahead_of_the_clock(1000, Some(1041), None)]
+    #[case::missing(1000, None, None)]
+    #[tokio::test(start_paused = true)]
+    async fn echoes_are_measured_on_a_wrapping_clock(#[case] offset: u32, #[case] echo: Option<u32>, #[case] srtt: Option<u64>) {
+        let mut tcb = default_tcb(SeqNum(1000));
+        tcb.accept_timestamps(1);
+        tcb.timestamps.as_mut().unwrap().offset = offset;
+        tcb.add_inflight_packet(vec![1; 500]).unwrap();
+        tokio::time::advance(Duration::from_millis(40)).await;
+        tcb.acknowledge(tcb.get_seq(), echo);
+        assert_eq!(tcb.rto.srtt, srtt.map(Duration::from_millis));
+    }
+
+    /// The echo skips segments beyond a gap and never moves backward while TS.Recent is valid (RFC
+    /// 7323 §4.3).
+    #[test]
+    fn the_echo_follows_the_stream() {
+        let mut tcb = default_tcb(SeqNum(1000));
+        tcb.accept_timestamps(100);
+        let echo = |tcb: &Tcb| tcb.timestamp_to_send().unwrap().1;
+        tcb.record_timestamp(SeqNum(2000), 200);
+        assert_eq!(echo(&tcb), 100);
+        tcb.record_timestamp(SeqNum(1000), 150);
+        assert_eq!(echo(&tcb), 150);
+        tcb.record_timestamp(SeqNum(1000), 120);
+        assert_eq!(echo(&tcb), 150);
+    }
+
+    /// After a long idle period the peer's clock may have wrapped. An older timestamp can then
+    /// replace the expired reference (RFC 7323 §5.5).
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_timestamp_no_longer_marks_old_duplicates() {
+        let mut tcb = default_tcb(SeqNum(1000));
+        assert!(!tcb.is_old_duplicate(0), "no timestamps were negotiated");
+        tcb.accept_timestamps(0);
+        assert!(tcb.is_old_duplicate(u32::MAX), "the comparison did not wrap");
+        assert!(!tcb.is_old_duplicate(0) && !tcb.is_old_duplicate(1));
+
+        tokio::time::advance(TIMESTAMP_LIFETIME).await;
+        assert!(!tcb.is_old_duplicate(u32::MAX));
+        tcb.record_timestamp(SeqNum(1000), u32::MAX);
+        assert!(tcb.is_old_duplicate(u32::MAX - 1));
     }
 
     /// RFC 6298 §2.4: a configured timeout below one second is raised to one second.
