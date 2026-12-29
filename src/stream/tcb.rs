@@ -371,6 +371,10 @@ impl Tcb {
         (len > 0).then(|| self.received.drain(..len).collect())
     }
 
+    /// Number of acknowledged bytes still waiting for handoff to the reader.
+    pub(super) fn received_len(&self) -> usize {
+        self.received.len()
+    }
     pub(super) fn increase_seq(&mut self) {
         self.seq += 1;
     }
