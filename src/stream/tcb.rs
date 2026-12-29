@@ -14,8 +14,12 @@ pub(super) const MAX_COUNT_FOR_DUP_ACK: usize = 3; // Maximum number of duplicat
 /// Retransmission timeout, and the floor RFC 6298 §2.4 rounds a configured one up to
 pub(super) const RTO: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// RFC 6298 §2.4 recommends a one-second minimum. On a link with a few milliseconds of latency,
+/// that can cost hundreds of round trips. Use the same 200 ms minimum as Linux.
+pub(super) const MIN_RTO: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Ceiling on the backed-off retransmission timeout; RFC 6298 §2.5 permits one of at least 60 seconds
-const MAX_RTO: std::time::Duration = std::time::Duration::from_secs(60);
+pub(super) const MAX_RTO: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// R2, the transmission count at which the connection closes. Seven reaches 123 seconds against
 /// RFC 9293 §3.8.3's SHLD-11 of at least 100.
@@ -91,12 +95,7 @@ pub(crate) struct Tcb {
     max_unacked_bytes: u32,
     read_buffer_size: usize,
     max_count_for_dup_ack: usize,
-    /// Configured retransmission timeout, the value `current_rto` collapses back to.
-    rto: std::time::Duration,
-    /// Retransmission timeout in force, doubled on every expiry per RFC 6298 §5.5 up to `MAX_RTO` or `rto`, whichever is larger.
-    /// RFC 6298 §2's round-trip estimator is absent, so this starts at the configured timeout and
-    /// returns to it rather than being recomputed from a measurement.
-    current_rto: std::time::Duration,
+    rto: Rto,
     max_retransmit_count: usize,
 }
 
@@ -165,8 +164,7 @@ impl Tcb {
             max_unacked_bytes,
             read_buffer_size,
             max_count_for_dup_ack,
-            rto,
-            current_rto: rto,
+            rto: Rto::new(rto),
             max_retransmit_count,
         }
     }
@@ -178,6 +176,12 @@ impl Tcb {
         self.peer_mss = mss.max(88);
     }
 
+    /// Keep the ceiling at least as high as the initial timeout. Clamp the floor between the clock
+    /// granularity and the ceiling.
+    pub(super) fn set_rto_bounds(&mut self, min: Duration, max: Duration) {
+        self.rto.max = max.max(self.rto.current);
+        self.rto.min = min.clamp(CLOCK_GRANULARITY, self.rto.max);
+    }
     pub fn calculate_payload_max_len(&self, ip_header_size: usize, tcp_header_size: usize) -> usize {
         let send_window = self.get_send_window() as usize;
         let mtu = self.get_mtu() as usize;
@@ -430,7 +434,7 @@ impl Tcb {
         self.send_window = self.honoured_window(tcp_header);
         if self.send_window > 0 {
             if self.persist_probe.take().is_some() && self.inflight_packets.is_empty() && self.inflight_fin.is_none() {
-                self.current_rto = self.rto;
+                self.rto.current = self.rto.base;
             }
             if let Some(fin) = self.inflight_fin.as_mut() {
                 fin.window_opened = true;
@@ -589,9 +593,9 @@ impl Tcb {
             Some((&seq, _)) if ack <= seq => return,
             _ => {}
         }
-        // RFC 6298 §3: a sample from a retransmitted segment is ambiguous, so only a segment sent
-        // once is the measurement §5's note collapses the backed-off timeout on.
-        let mut measured = false;
+        if let Some(sample) = self.round_trip(ack) {
+            self.rto.sample(sample);
+        }
         if let Some(seq) = self
             .inflight_packets
             .iter()
@@ -604,30 +608,31 @@ impl Tcb {
                 inflight_packet.payload.drain(0..distance);
                 inflight_packet.seq = ack;
                 self.inflight_packets.insert(ack, inflight_packet);
-            } else {
-                measured |= inflight_packet.retransmit_count == 0;
             }
         }
-        self.inflight_packets.retain(|_, p| {
-            if ack < p.seq + p.payload.len() as u32 {
-                return true; // keep the packet in the inflight_packets
-            }
-            measured |= p.retransmit_count == 0;
-            false // remove this packet
-        });
-        if measured {
-            // With no estimator, the computation RFC 6298 §5's note calls for gives the configured
-            // timeout back, collapsing whatever §5.5 backed it off to.
-            self.current_rto = self.rto;
-        }
+        self.inflight_packets.retain(|_, p| ack < p.seq + p.payload.len() as u32);
         if let Some(head) = self.inflight_packets.values_mut().next() {
             // RFC 6298 §5.3: restart the retransmission timer when an ACK acknowledges new data.
             head.send_time = tokio::time::Instant::now();
         }
     }
 
-    pub(crate) fn find_inflight_packet_mut(&mut self, seq: SeqNum) -> Option<&mut InflightPacket> {
-        self.inflight_packets.get_mut(&seq)
+    /// Samples the oldest segment once `ack` covers it in full. Skip the entire sample if the ACK
+    /// covers retransmitted data because either copy could have prompted it (RFC 6298 §3).
+    fn round_trip(&self, ack: SeqNum) -> Option<Duration> {
+        if self.inflight_packets.values().any(|p| p.seq < ack && p.retransmitted) {
+            return None;
+        }
+        let (_, oldest) = self.inflight_packets.first_key_value()?;
+        (oldest.seq + oldest.payload.len() as u32 <= ack).then(|| oldest.sent_at.elapsed())
+    }
+
+    /// Returns the segment at `seq` for retransmission before its timer expires.
+    pub(crate) fn take_fast_retransmit(&mut self, seq: SeqNum) -> Option<InflightPacket> {
+        let packet = self.inflight_packets.get_mut(&seq)?;
+        packet.retransmit_count += 1;
+        packet.retransmitted = true;
+        Some(packet.clone())
     }
 
     pub(crate) fn arm_inflight_syn(&mut self, seq: SeqNum) {
@@ -690,6 +695,7 @@ impl Tcb {
             return None;
         }
         packet.probed_zero_window = false;
+        packet.retransmitted = true;
         packet.send_time = tokio::time::Instant::now();
         Some(packet.clone())
     }
@@ -718,33 +724,29 @@ impl Tcb {
         self.time_wait_deadline = None;
     }
 
-    fn backoff_rto(&mut self) {
-        self.current_rto = self.current_rto.saturating_mul(2).min(MAX_RTO.max(self.rto));
-    }
-
     /// The deadline the connection waits on: the earliest send time in the inflight queue (or an
     /// unacknowledged SYN|ACK or FIN, including zero-window probes) plus the current
     /// retransmission timeout, when the sum fits the clock.
     pub(crate) fn get_retransmission_deadline(&self) -> Option<tokio::time::Instant> {
         if let Some(packet) = self.inflight_packets.values().next() {
-            return packet.send_time.checked_add(self.current_rto);
+            return packet.send_time.checked_add(self.rto.current);
         }
         if self.state == TcpState::SynReceived
             && let Some(syn) = self.inflight_syn
         {
-            return syn.send_time.checked_add(self.current_rto);
+            return syn.send_time.checked_add(self.rto.current);
         }
         if matches!(self.state, TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck)
             && let Some(fin) = self.inflight_fin
         {
-            return fin.send_time.checked_add(self.current_rto);
+            return fin.send_time.checked_add(self.rto.current);
         }
         if matches!(self.state, TcpState::Established | TcpState::CloseWait)
             && self.send_window == 0
             && self.inflight_packets.is_empty()
             && let Some(probe) = self.persist_probe
         {
-            return probe.send_time.checked_add(self.current_rto);
+            return probe.send_time.checked_add(self.rto.current);
         }
         None
     }
@@ -759,7 +761,7 @@ impl Tcb {
         let Some(syn) = self.inflight_syn.as_mut() else {
             return (None, false);
         };
-        if syn.send_time.elapsed() < self.current_rto {
+        if syn.send_time.elapsed() < self.rto.current {
             return (None, false);
         }
         if syn.retransmit_count + 1 >= self.max_retransmit_count {
@@ -768,7 +770,7 @@ impl Tcb {
         syn.retransmit_count += 1;
         syn.send_time = tokio::time::Instant::now();
         let seq = syn.seq;
-        self.backoff_rto();
+        self.rto.back_off();
         (Some(seq), false)
     }
 
@@ -783,7 +785,7 @@ impl Tcb {
         let Some(fin) = self.inflight_fin.as_mut() else {
             return (None, false);
         };
-        if fin.send_time.elapsed() < self.current_rto {
+        if fin.send_time.elapsed() < self.rto.current {
             return (None, false);
         }
         if advance_r2_or_probe(
@@ -797,7 +799,7 @@ impl Tcb {
         }
         fin.send_time = tokio::time::Instant::now();
         let seq = fin.seq;
-        self.backoff_rto();
+        self.rto.back_off();
         (Some(seq), false)
     }
 
@@ -812,7 +814,7 @@ impl Tcb {
         let Some(probe) = self.persist_probe.as_mut() else {
             return (None, false);
         };
-        if probe.send_time.elapsed() < self.current_rto {
+        if probe.send_time.elapsed() < self.rto.current {
             return (None, false);
         }
         if probe.unanswered_probes + 1 >= self.max_retransmit_count {
@@ -820,7 +822,7 @@ impl Tcb {
         }
         probe.unanswered_probes += 1;
         probe.send_time = tokio::time::Instant::now();
-        self.backoff_rto();
+        self.rto.back_off();
         (Some(self.seq - 1), false)
     }
 
@@ -831,7 +833,7 @@ impl Tcb {
         let Some(packet) = self.inflight_packets.values_mut().next() else {
             return (None, false);
         };
-        if !packet.is_timed_out(self.current_rto) {
+        if !packet.is_timed_out(self.rto.current) {
             return (None, false);
         }
         if advance_r2_or_probe(
@@ -845,10 +847,12 @@ impl Tcb {
         }
         if self.send_window == 0 {
             packet.probed_zero_window = true;
+        } else {
+            packet.retransmitted = true;
         }
         packet.send_time = tokio::time::Instant::now(); // restart the timer, per RFC 6298 §5.6
         let packet = packet.clone();
-        self.backoff_rto(); // back off the timer, per RFC 6298 §5.5
+        self.rto.back_off(); // back off the timer, per RFC 6298 §5.5
         (Some(packet), false)
     }
 
@@ -899,6 +903,59 @@ fn advance_r2_or_probe(
     false
 }
 
+/// Minimum duration of an RTT sample.
+const CLOCK_GRANULARITY: Duration = Duration::from_millis(1);
+
+/// Use the configured timeout until the first RTT sample. Then add the larger of four times the RTT
+/// variation and one clock tick to the smoothed RTT, subject to the configured bounds (RFC 6298
+/// §2).
+#[derive(Debug, Clone)]
+struct Rto {
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    /// The timeout as configured or last measured.
+    base: Duration,
+    /// Each expiry doubles the active timeout up to `max`, starting from `base` (RFC 6298 §5.5).
+    current: Duration,
+    min: Duration,
+    max: Duration,
+}
+
+impl Rto {
+    fn new(initial: Duration) -> Self {
+        Self {
+            srtt: None,
+            rttvar: Duration::ZERO,
+            base: initial,
+            current: initial,
+            min: MIN_RTO,
+            max: MAX_RTO.max(initial),
+        }
+    }
+
+    fn sample(&mut self, rtt: Duration) {
+        let rtt = rtt.max(CLOCK_GRANULARITY);
+        let srtt = match self.srtt {
+            None => {
+                self.rttvar = rtt / 2;
+                rtt
+            }
+            // §2.3: the variation is taken against the smoothed value from before this sample.
+            Some(srtt) => {
+                self.rttvar = (self.rttvar * 3 + srtt.abs_diff(rtt)) / 4;
+                (srtt * 7 + rtt) / 8
+            }
+        };
+        self.srtt = Some(srtt);
+        self.base = (srtt + (self.rttvar * 4).max(CLOCK_GRANULARITY)).clamp(self.min, self.max);
+        self.current = self.base;
+    }
+
+    fn back_off(&mut self) {
+        self.current = self.current.saturating_mul(2).min(self.max);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct InflightSyn {
     seq: SeqNum,
@@ -925,7 +982,12 @@ struct PersistProbe {
 pub struct InflightPacket {
     pub seq: SeqNum,
     pub payload: Vec<u8>,
+    /// Last timer start. An advancing ACK can restart the oldest segment's timer without resending
+    /// it.
     pub send_time: tokio::time::Instant,
+    sent_at: tokio::time::Instant,
+    /// An ACK alone cannot identify which transmission it covers.
+    retransmitted: bool,
     pub retransmit_count: usize,
     unanswered_probes: usize,
     window_opened: bool,
@@ -934,10 +996,13 @@ pub struct InflightPacket {
 
 impl InflightPacket {
     fn new(seq: SeqNum, payload: Vec<u8>) -> Self {
+        let now = tokio::time::Instant::now();
         Self {
             seq,
             payload,
-            send_time: tokio::time::Instant::now(),
+            send_time: now,
+            sent_at: now,
+            retransmitted: false,
             retransmit_count: 0,
             unanswered_probes: 0,
             window_opened: false,
@@ -1174,18 +1239,77 @@ mod tests {
         tcb.add_inflight_packet(vec![1; 500]).unwrap();
         tokio::time::advance(RTO).await;
         assert!(tcb.collect_timed_out_inflight_packet().0.is_some());
-        assert_eq!(tcb.current_rto, RTO * 2);
+        assert_eq!(tcb.rto.current, RTO * 2);
 
         // the retransmitted segment cannot say which transmission the acknowledgement answers
         tcb.update_inflight_packet_queue(tcb.get_seq());
         assert!(tcb.is_inflight_queue_empty());
-        assert_eq!(tcb.current_rto, RTO * 2);
+        assert_eq!(tcb.rto.current, RTO * 2);
 
         // a segment sent exactly once, whose acknowledgement is the measurement
         tcb.add_inflight_packet(vec![2; 500]).unwrap();
         tcb.update_inflight_packet_queue(tcb.get_seq());
         assert!(tcb.is_inflight_queue_empty());
-        assert_eq!(tcb.current_rto, RTO);
+        assert_eq!(tcb.rto.current, MIN_RTO);
+    }
+
+    /// The first sample sets the smoothed RTT. Later samples adjust it (RFC 6298 §2.2 and §2.3).
+    #[test]
+    fn round_trips_move_the_estimate() {
+        let mut rto = Rto::new(RTO);
+        rto.sample(Duration::from_millis(100));
+        assert_eq!(rto.current, Duration::from_millis(300), "100ms + 4 * 50ms");
+
+        // rttvar = 3/4 * 50ms + 1/4 * |100ms - 200ms|, srtt = 7/8 * 100ms + 1/8 * 200ms
+        rto.sample(Duration::from_millis(200));
+        assert_eq!(rto.current, Duration::from_micros(362_500), "112.5ms + 4 * 62.5ms");
+    }
+
+    #[rstest]
+    #[case::defaults(MIN_RTO, MAX_RTO, MIN_RTO, MAX_RTO)]
+    #[case::floor_of_zero(Duration::ZERO, MAX_RTO, Duration::from_millis(3), MAX_RTO)]
+    #[case::ceiling_below_the_initial_timeout(MIN_RTO, Duration::ZERO, MIN_RTO, RTO)]
+    #[case::floor_above_the_ceiling(MAX_RTO * 2, MAX_RTO, MAX_RTO, MAX_RTO)]
+    fn the_estimate_stays_within_its_bounds(#[case] min: Duration, #[case] max: Duration, #[case] least: Duration, #[case] most: Duration) {
+        let mut tcb = default_tcb(SeqNum(1000));
+        tcb.set_rto_bounds(min, max);
+        tcb.rto.sample(Duration::ZERO);
+        assert_eq!(tcb.rto.current, least);
+        tcb.rto.sample(MAX_RTO * 10);
+        assert_eq!(tcb.rto.current, most);
+        tcb.rto.back_off();
+        assert_eq!(tcb.rto.current, most);
+    }
+
+    /// An advancing ACK restarts the oldest segment's timer. Measure its RTT once, from the
+    /// original send until the ACK covers the whole segment.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_trip_is_measured_from_the_transmission() {
+        let mut tcb = default_tcb(SeqNum(1000));
+        let start = tcb.get_seq();
+        tcb.add_inflight_packet(vec![1; 500]).unwrap();
+        tcb.add_inflight_packet(vec![2; 500]).unwrap();
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tcb.update_inflight_packet_queue(start + 250);
+        assert_eq!(tcb.rto.srtt, None, "part of a segment was measured");
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tcb.update_inflight_packet_queue(start + 1000);
+        assert_eq!(tcb.rto.srtt, Some(Duration::from_millis(200)));
+    }
+
+    /// An ACK covering a retransmission gives no RTT sample, even if it also covers later segments
+    /// sent only once (RFC 6298 §3).
+    #[tokio::test(start_paused = true)]
+    async fn an_ack_covering_a_retransmission_is_not_measured() {
+        let mut tcb = default_tcb(SeqNum(1000));
+        let start = tcb.get_seq();
+        tcb.add_inflight_packet(vec![1; 500]).unwrap();
+        tcb.add_inflight_packet(vec![2; 500]).unwrap();
+        assert_eq!(tcb.take_fast_retransmit(start).unwrap().payload, vec![1; 500]);
+        assert_eq!(tcb.rto.current, RTO, "a fast retransmit is no timeout");
+        tcb.update_inflight_packet_queue(tcb.get_seq());
+        assert_eq!(tcb.rto.srtt, None);
     }
 
     /// RFC 6298 §2.4: a configured timeout below one second is raised to one second.
@@ -1244,7 +1368,7 @@ mod tests {
         // ACKing the first segment past second_initial_send_time + 4s restarts the timer on the second
         tokio::time::advance(Duration::from_millis(2000)).await;
         tcb.update_inflight_packet_queue(second_seq);
-        assert_eq!(tcb.current_rto, RTO * 4);
+        assert_eq!(tcb.rto.current, RTO * 4);
         assert!(tcb.collect_timed_out_inflight_packet().0.is_none());
         tokio::time::advance(RTO * 4).await;
         let head_retry = tcb.collect_timed_out_inflight_packet().0.unwrap();
@@ -1262,7 +1386,7 @@ mod tests {
         tcb.add_inflight_packet(vec![1; 500]).unwrap();
         tokio::time::advance(rto).await;
         assert!(tcb.collect_timed_out_inflight_packet().0.is_some());
-        assert!(tcb.current_rto >= rto, "the backoff shortened the timeout to {:?}", tcb.current_rto);
+        assert!(tcb.rto.current >= rto, "the backoff shortened the timeout to {:?}", tcb.rto.current);
     }
 
     /// RFC 6298 §5.5: every expiry backs the connection's timer off, so the segment is retransmitted
@@ -1292,7 +1416,7 @@ mod tests {
                 assert!(packet.is_none());
                 assert!(exhausted);
             }
-            assert!(tcb.current_rto > RTO);
+            assert!(tcb.rto.current > RTO);
         }
 
         // the segment stays outstanding at R2; the connection closes rather than the queue losing it

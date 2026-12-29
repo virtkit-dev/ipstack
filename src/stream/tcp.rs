@@ -3,7 +3,10 @@ use crate::{
     PacketReceiver, PacketSender, TTL,
     error::IpStackError,
     packet::{IpHeader, NetworkPacket, NetworkTuple, TcpFlags, TransportHeader, tcp_header_flags, tcp_header_fmt},
-    stream::tcb::{MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_UNACK, PacketType, READ_BUFFER_SIZE, READ_CHUNK, RTO, Tcb, TcpState},
+    stream::tcb::{
+        MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_RTO, MAX_UNACK, MIN_RTO, PacketType, READ_BUFFER_SIZE, READ_CHUNK, RTO, Tcb,
+        TcpState,
+    },
 };
 use atomic_waker::AtomicWaker;
 use etherparse::{IpNumber, Ipv4Header, Ipv6FlowLabel, TcpHeader, TcpOptionElement};
@@ -47,8 +50,13 @@ pub struct TcpConfig {
     pub read_buffer_size: usize,
     /// Maximum number of duplicate ACKs before triggering fast retransmission.
     pub max_count_for_dup_ack: usize,
-    /// Retransmission timeout duration.
+    /// Initial retransmission timeout. Both the default and the minimum are 1 second.
     pub rto: std::time::Duration,
+    /// Minimum retransmission timeout based on measured round trips. Defaults to 200 milliseconds.
+    pub min_rto: std::time::Duration,
+    /// Maximum timeout for both estimates and backoff. Defaults to 60 seconds and is raised to at
+    /// least the initial `rto`.
+    pub max_rto: std::time::Duration,
     /// R2, the transmission count of one segment at which the connection closes.
     pub max_retransmit_count: usize,
     /// TCP options
@@ -74,6 +82,8 @@ impl Default for TcpConfig {
             read_buffer_size: READ_BUFFER_SIZE,
             max_count_for_dup_ack: MAX_COUNT_FOR_DUP_ACK,
             rto: RTO,
+            min_rto: MIN_RTO,
+            max_rto: MAX_RTO,
             max_retransmit_count: MAX_RETRANSMIT_COUNT,
             options: Default::default(),
         }
@@ -235,6 +245,7 @@ impl IpStackTcpStream {
             config.rto,
             config.max_retransmit_count,
         );
+        tcb.set_rto_bounds(config.min_rto, config.max_rto);
         // Like the window scale, the MSS option is read only from a segment carrying SYN.
         if let Some(mss) = tcp.options_iterator().flatten().find_map(|option| match option {
             TcpOptionElement::MaximumSegmentSize(mss) => Some(mss),
@@ -1263,9 +1274,8 @@ fn handle_ack_packet(
             write_packet_to_device(up_packet_sender, network_tuple, tcb, None, TcpFlags::ACK, None, None)?;
         }
         PacketType::RetransmissionRequest => {
-            if let Some(packet) = tcb.find_inflight_packet_mut(incoming_ack) {
-                packet.retransmit_count += 1;
-                let (s, p) = (packet.seq, packet.payload.clone());
+            if let Some(packet) = tcb.take_fast_retransmit(incoming_ack) {
+                let (s, p) = (packet.seq, packet.payload);
                 let state = tcb.get_state();
                 let l_info = LocalInfo(tcb.get_seq(), tcb.get_ack());
                 log::debug!(
