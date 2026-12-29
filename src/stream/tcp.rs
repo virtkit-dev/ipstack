@@ -329,6 +329,11 @@ impl IpStackTcpStream {
 
 impl AsyncRead for IpStackTcpStream {
     fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        // A full buffer must never wait for data or consume a queued chunk.
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
         // if there is data in the temp buffer, read it first
         if !self.temp_read_buffer.is_empty() {
             let len = std::cmp::min(buf.remaining(), self.temp_read_buffer.len());
@@ -2623,6 +2628,56 @@ mod tests {
             }
         }
         assert_eq!(announced, [READ_CHUNK, 2 * READ_CHUNK, BUFFER]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_without_room_completes_and_takes_nothing() {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+
+        let segment = peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, b"data");
+        stream.stream_sender().send(segment).unwrap();
+        written(&mut up_rx).await;
+        assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+        let mut received = [0; 4];
+        stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"data");
+    }
+
+    /// Read all acknowledged bytes in order after FIN or RST, even when the transfer spans more
+    /// chunks than Tokio's per-task budget allows in one turn.
+    #[rstest]
+    #[case::closed(TcpFlags::FIN)]
+    #[case::reset(TcpFlags::RST)]
+    #[tokio::test(start_paused = true)]
+    async fn everything_acknowledged_is_read_after_the_session_ends(#[case] end: TcpFlags) {
+        const SEGMENTS: u32 = 300;
+        let config = TcpConfig {
+            read_buffer_size: 1 << 20,
+            ..TcpConfig::default()
+        };
+        let (mut stream, mut up_rx, local_seq) = established_with(None, config).await;
+        for index in 0..SEGMENTS {
+            let segment = peer_segment(1001 + index * 1000, local_seq, TcpFlags::ACK, u16::MAX, &[index as u8; 1000]);
+            stream.stream_sender().send(segment).unwrap();
+        }
+        let seq = 1001 + SEGMENTS * 1000;
+        stream
+            .stream_sender()
+            .send(peer_segment(seq, local_seq, TcpFlags::ACK | end, u16::MAX, &[]))
+            .unwrap();
+        written(&mut up_rx).await;
+
+        let mut received = Vec::new();
+        let result = stream.read_to_end(&mut received).await;
+        assert_eq!(result.is_err(), end == TcpFlags::RST);
+        assert_eq!(received.len(), SEGMENTS as usize * 1000);
+        assert!(
+            received
+                .chunks(1000)
+                .zip(0..SEGMENTS)
+                .all(|(chunk, index)| chunk == [index as u8; 1000])
+        );
     }
 
     #[tokio::test]
