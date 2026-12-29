@@ -1,6 +1,7 @@
 use super::seqnum::SeqNum;
 use etherparse::TcpHeader;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, VecDeque},
     time::Duration,
 };
@@ -81,6 +82,8 @@ pub(crate) struct Tcb {
     unordered_packets: BTreeMap<SeqNum, Vec<u8>>,
     unordered_fin_seq: Option<SeqNum>,
     received: VecDeque<u8>,
+    /// Last advertised receive window in bytes, as decoded by the peer.
+    announced_window: Cell<u32>,
     /// A reset before the peer's FIN makes reads fail after the acknowledged data runs out.
     aborted: bool,
     duplicate_ack_count: usize,
@@ -155,6 +158,7 @@ impl Tcb {
             unordered_packets: BTreeMap::new(),
             unordered_fin_seq: None,
             received: VecDeque::new(),
+            announced_window: Cell::new(0),
             aborted: false,
             duplicate_ack_count: 0,
             duplicate_ack_count_helper: seq.into(),
@@ -483,6 +487,21 @@ impl Tcb {
         // RFC 7323 §2.3: SEG.WND = RCV.WND >> Rcv.Wind.Shift
         let window = self.get_available_read_buffer_size() >> self.recv_window_shift.unwrap_or(0);
         window.try_into().unwrap_or(u16::MAX)
+    }
+    /// Records the advertised window after scaling. SYN segments carry an unscaled window (RFC 7323
+    /// §2.2).
+    pub(super) fn note_window_announced(&self, field: u16, syn: bool) {
+        let shift = if syn { 0 } else { self.recv_window_shift.unwrap_or(0) };
+        self.announced_window.set((field as u32) << shift);
+    }
+    /// Send a separate update only when the advertised window grows to at least twice its previous
+    /// size and reaches the smaller of the MTU and the read buffer size. This gives the peer room
+    /// for a full segment when possible and avoids an ACK per read (RFC 9293 §3.8.6.2.2).
+    pub(super) fn is_window_update_due(&self) -> bool {
+        let window = (self.get_scaled_recv_window() as u32) << self.recv_window_shift.unwrap_or(0);
+        let announced = self.announced_window.get();
+        let full_segment = (self.mtu as u32).min(self.read_buffer_size.try_into().unwrap_or(u32::MAX));
+        window > announced && window >= full_segment.max(announced.saturating_mul(2))
     }
     pub(super) fn get_recv_window_shift(&self) -> Option<u8> {
         self.recv_window_shift
