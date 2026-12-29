@@ -230,14 +230,11 @@ impl IpStackTcpStream {
         }
 
         // RFC 7323 §2.2: a window scale option is read only from a segment carrying SYN.
-        let peer_window_shift = tcp.options_iterator().flatten().find_map(|option| match option {
-            TcpOptionElement::WindowScale(shift) => Some(shift),
-            _ => None,
-        });
+        let offered = PeerOptions::parse(tcp.options.as_slice());
         let mut tcb = Tcb::new(
             SeqNum(tcp.sequence_number),
             tcp.window_size,
-            peer_window_shift,
+            offered.window_scale,
             mtu,
             config.max_unacked_bytes,
             config.read_buffer_size,
@@ -247,10 +244,7 @@ impl IpStackTcpStream {
         );
         tcb.set_rto_bounds(config.min_rto, config.max_rto);
         // Like the window scale, the MSS option is read only from a segment carrying SYN.
-        if let Some(mss) = tcp.options_iterator().flatten().find_map(|option| match option {
-            TcpOptionElement::MaximumSegmentSize(mss) => Some(mss),
-            _ => None,
-        }) {
+        if let Some(mss) = offered.max_segment_size {
             tcb.set_peer_mss(mss);
         }
 
@@ -488,6 +482,40 @@ impl AsyncWrite for IpStackTcpStream {
         }
         // Completion may have happened since the initial poll or state snapshot.
         self.shutdown.poll_ready(cx).map(Ok)
+    }
+}
+
+/// TCP options the stack recognizes on incoming segments.
+#[derive(Debug, Default, PartialEq)]
+struct PeerOptions {
+    max_segment_size: Option<u16>,
+    window_scale: Option<u8>,
+}
+
+impl PeerOptions {
+    /// The etherparse iterator stops at an unknown option. Skip unknown options by length so later
+    /// options remain visible (RFC 9293 §3.2). Stop at the first malformed option.
+    fn parse(mut options: &[u8]) -> Self {
+        let mut parsed = Self::default();
+        loop {
+            let length = match options {
+                [] | [0, ..] => break,
+                [1, ..] => 1,
+                [2, 4, a, b, ..] => {
+                    parsed.max_segment_size = Some(u16::from_be_bytes([*a, *b]));
+                    4
+                }
+                [3, 3, shift, ..] => {
+                    parsed.window_scale = Some(*shift);
+                    3
+                }
+                [2 | 3, ..] => break,
+                [_, length, ..] if (2..=options.len()).contains(&(*length as usize)) => *length as usize,
+                _ => break,
+            };
+            options = &options[length..];
+        }
+        parsed
     }
 }
 
@@ -1659,6 +1687,21 @@ mod tests {
             panic!("the emitted SYN-ACK is not a TCP packet");
         };
         (stream, syn_ack.clone(), up_rx)
+    }
+
+    #[rstest]
+    #[case::none(&[], None, None)]
+    #[case::both(&[2, 4, 5, 180, 1, 3, 3, 7], Some(1460), Some(7))]
+    #[case::unknown_option_first(&[30, 4, 3, 3, 3, 3, 9], None, Some(9))]
+    #[case::after_the_end(&[0, 3, 3, 7], None, None)]
+    #[case::length_of_zero(&[3, 3, 7, 30, 0, 2, 4, 5, 180], None, Some(7))]
+    #[case::length_past_the_header(&[30, 9, 3, 3, 7, 0, 0, 0], None, None)]
+    #[case::missing_length(&[1, 1, 1, 30], None, None)]
+    #[case::wrong_length(&[3, 4, 7, 0, 2, 4, 5, 180], None, None)]
+    #[case::cut_short(&[1, 1, 3, 3], None, None)]
+    fn peer_options_are_read_within_their_bounds(#[case] options: &[u8], #[case] mss: Option<u16>, #[case] window_scale: Option<u8>) {
+        let parsed = PeerOptions::parse(options);
+        assert_eq!((parsed.max_segment_size, parsed.window_scale), (mss, window_scale));
     }
 
     #[tokio::test]
