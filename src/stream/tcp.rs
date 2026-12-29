@@ -250,6 +250,9 @@ impl IpStackTcpStream {
         if let Some((tsval, _)) = offered.timestamp {
             tcb.accept_timestamps(tsval);
         }
+        if offered.sack_permitted {
+            tcb.permit_sack();
+        }
 
         let (stream_sender, stream_receiver) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
         let data_channel_len = config.read_buffer_size.div_ceil(READ_CHUNK).max(1);
@@ -495,6 +498,8 @@ struct PeerOptions {
     window_scale: Option<u8>,
     /// TSval and TSecr.
     timestamp: Option<(u32, u32)>,
+    sack_permitted: bool,
+    sack_blocks: Vec<(SeqNum, SeqNum)>,
 }
 
 impl PeerOptions {
@@ -518,7 +523,17 @@ impl PeerOptions {
                     parsed.timestamp = Some((u32::from_be_bytes([*a, *b, *c, *d]), u32::from_be_bytes([*e, *f, *g, *h])));
                     10
                 }
-                [2 | 3 | 8, ..] => break,
+                [4, 2, ..] => {
+                    parsed.sack_permitted = true;
+                    2
+                }
+                [5, length @ (10 | 18 | 26 | 34), rest @ ..] if rest.len() >= *length as usize - 2 => {
+                    let (words, _) = rest[..*length as usize - 2].as_chunks::<4>();
+                    let edges: Vec<_> = words.iter().map(|word| SeqNum(u32::from_be_bytes(*word))).collect();
+                    parsed.sack_blocks = edges.as_chunks::<2>().0.iter().map(|&[start, end]| (start, end)).collect();
+                    *length as usize
+                }
+                [2..=5 | 8, ..] => break,
                 [_, length, ..] if (2..=options.len()).contains(&(*length as usize)) => *length as usize,
                 _ => break,
             };
@@ -1077,6 +1092,7 @@ async fn tcp_main_logic_loop(
             if incoming_ack > tcb.get_last_received_ack() {
                 tcb.acknowledge(incoming_ack, incoming_options.timestamp.map(|(_, tsecr)| tsecr));
             }
+            tcb.record_sack_blocks(&incoming_options.sack_blocks);
         }
 
         let pkt_type = tcb.check_pkt_type(tcp_header, &payload);
@@ -1415,6 +1431,7 @@ fn receive_segment(
     }
     tcb.acknowledge_unordered_packets();
     let fin_taken = tcb.take_unordered_fin();
+    tcb.update_sack_blocks(seq);
     hand_over_received(tcb, network_tuple, data_tx, read_notify);
     write_packet_to_device(up_packet_sender, network_tuple, tcb, None, TcpFlags::ACK, None, None)?;
     if fin_taken {
@@ -1491,6 +1508,19 @@ pub(crate) fn write_packet_to_device(
         && let Some(shift) = tcb.get_recv_window_shift()
     {
         tcp_options.push(TcpOptionElement::WindowScale(shift));
+    }
+    if flags.contains(TcpFlags::SYN) && tcb.is_sack_permitted() {
+        tcp_options.push(TcpOptionElement::SelectiveAcknowledgementPermitted);
+    }
+    // Received data gets a separate ACK. Put SACK blocks there to preserve payload space on data
+    // segments.
+    if flags == TcpFlags::ACK
+        && payload.is_none()
+        && let [first, rest @ ..] = tcb.sack_blocks_to_send()
+    {
+        let mut others = rest.iter().map(|(start, end)| (start.0, end.0));
+        let others = std::array::from_fn(|_| others.next());
+        tcp_options.push(TcpOptionElement::SelectiveAcknowledgement((first.0.0, first.1.0), others));
     }
     // Include negotiated timestamps on every outgoing segment (RFC 7323 §3.2).
     if let Some((tsval, tsecr)) = tcb.timestamp_to_send() {
@@ -1762,6 +1792,15 @@ mod tests {
         assert_eq!(PeerOptions::parse(options).timestamp, timestamp);
     }
 
+    #[rstest]
+    #[case::one(&[1, 1, 5, 10, 0, 0, 0, 1, 0, 0, 0, 2], &[(SeqNum(1), SeqNum(2))])]
+    #[case::two(&[5, 18, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4], &[(SeqNum(1), SeqNum(2)), (SeqNum(3), SeqNum(4))])]
+    #[case::half_a_block(&[5, 14, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3], &[])]
+    #[case::cut_short(&[5, 10, 0, 0], &[])]
+    fn peer_sack_blocks_are_read_within_their_bounds(#[case] options: &[u8], #[case] blocks: &[(SeqNum, SeqNum)]) {
+        assert_eq!(PeerOptions::parse(options).sack_blocks, blocks);
+    }
+
     #[tokio::test]
     async fn mtu_larger_than_read_buffer_keeps_initial_window_open() {
         let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
@@ -1964,6 +2003,71 @@ mod tests {
         let (mut stream, _, mut up_rx, _) = established_offering(&offer, &[Timestamp(100, 0)]).await;
         assert_eq!(stream.write(&[7; 3000]).await.unwrap(), 1448);
         assert_eq!(written(&mut up_rx).await[0].to_bytes().unwrap().len(), 1500);
+    }
+
+    // --- Selective acknowledgment ---
+
+    /// The SYN-ACK accepts the SACK offer. Later ACKs report data beyond gaps.
+    #[rstest]
+    #[case::offered(&[TcpOptionElement::SelectiveAcknowledgementPermitted], &[(SeqNum(1101), SeqNum(1201))])]
+    #[case::not_offered(&[], &[])]
+    #[tokio::test(start_paused = true)]
+    async fn an_ack_names_the_data_beyond_a_gap(#[case] offer: &[TcpOptionElement], #[case] blocks: &[(SeqNum, SeqNum)]) {
+        let (stream, syn_ack, mut up_rx, local_seq) = established_offering(offer, &[]).await;
+        assert_eq!(PeerOptions::parse(syn_ack.options.as_slice()).sack_permitted, !offer.is_empty());
+
+        let ahead = peer_segment(1101, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &[2; 100]);
+        stream.stream_sender().send(ahead).unwrap();
+        let ack = written(&mut up_rx).await;
+        assert_eq!(tcp_header_of(&ack[0]).acknowledgment_number, 1001);
+        assert_eq!(PeerOptions::parse(tcp_header_of(&ack[0]).options.as_slice()).sack_blocks, blocks);
+
+        let missing = peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &[1; 100]);
+        stream.stream_sender().send(missing).unwrap();
+        let ack = written(&mut up_rx).await;
+        assert_eq!(tcp_header_of(&ack[0]).acknowledgment_number, 1201);
+        assert_eq!(PeerOptions::parse(tcp_header_of(&ack[0]).options.as_slice()).sack_blocks, []);
+    }
+
+    /// The option space holds four blocks alone or three alongside timestamps.
+    #[rstest]
+    #[case::alone(None, 4)]
+    #[case::with_timestamps(Some(Timestamp(100, 0)), 3)]
+    #[tokio::test(start_paused = true)]
+    async fn as_many_blocks_as_fit_are_sent(#[case] timestamp: Option<TcpOptionElement>, #[case] count: usize) {
+        let timestamp: Vec<_> = timestamp.into_iter().collect();
+        let mut offer = timestamp.clone();
+        offer.push(TcpOptionElement::SelectiveAcknowledgementPermitted);
+        let (stream, _, mut up_rx, local_seq) = established_offering(&offer, &timestamp).await;
+        for seq in [1101, 1301, 1501, 1701, 1901] {
+            let segment = peer_segment_with(seq, local_seq, TcpFlags::ACK, &[1; 100], &timestamp);
+            stream.stream_sender().send(segment).unwrap();
+        }
+        let sent = written(&mut up_rx).await;
+        let options = PeerOptions::parse(tcp_header_of(sent.last().unwrap()).options.as_slice());
+        assert_eq!(options.sack_blocks.len(), count);
+        assert_eq!(options.sack_blocks[0], (SeqNum(1901), SeqNum(2001)));
+        assert_eq!(options.timestamp.is_some(), !timestamp.is_empty());
+    }
+
+    /// Only the segment the peer is missing goes out again, without waiting for a timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_reported_gap_is_resent_at_once() {
+        let offer = [
+            TcpOptionElement::MaximumSegmentSize(1000),
+            TcpOptionElement::SelectiveAcknowledgementPermitted,
+        ];
+        let (mut stream, _, mut up_rx, local_seq) = established_offering(&offer, &[]).await;
+        stream.write_all(&[7; 5000]).await.unwrap();
+        assert_eq!(written(&mut up_rx).await.len(), 5);
+
+        let blocks = TcpOptionElement::SelectiveAcknowledgement((local_seq + 2000, local_seq + 5000), [None; 3]);
+        let ack = peer_segment_with(1001, local_seq + 1000, TcpFlags::ACK, &[], &[blocks]);
+        stream.stream_sender().send(ack).unwrap();
+        let resent = written(&mut up_rx).await;
+        assert_eq!(resent.len(), 1);
+        assert_eq!(tcp_header_of(&resent[0]).sequence_number, local_seq + 1000);
+        assert_eq!(resent[0].payload.as_ref().unwrap().len(), 1000);
     }
 
     // --- Handshake & initial write tests ---

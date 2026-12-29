@@ -99,6 +99,10 @@ pub(crate) struct Tcb {
     max_retransmit_count: usize,
     /// Tracks recovery until the peer acknowledges all data outstanding at the timeout.
     loss_recovery: Option<LossRecovery>,
+    /// The peer offered SACK in its SYN, enabling it in both directions (RFC 2018).
+    sack_permitted: bool,
+    /// Contiguous ranges beyond gaps, most recently updated first.
+    sack_blocks: Vec<(SeqNum, SeqNum)>,
     /// A timestamp offer in the peer's SYN enables timestamps in both directions.
     timestamps: Option<Timestamps>,
 }
@@ -171,6 +175,8 @@ impl Tcb {
             rto: Rto::new(rto),
             max_retransmit_count,
             loss_recovery: None,
+            sack_permitted: false,
+            sack_blocks: Vec::new(),
             timestamps: None,
         }
     }
@@ -188,6 +194,65 @@ impl Tcb {
         self.rto.max = max.max(self.rto.current);
         self.rto.min = min.clamp(CLOCK_GRANULARITY, self.rto.max);
     }
+    pub(super) fn permit_sack(&mut self) {
+        self.sack_permitted = true;
+    }
+
+    pub(super) fn is_sack_permitted(&self) -> bool {
+        self.sack_permitted
+    }
+
+    /// Report the range containing `seq` first if it still lies beyond a gap. Repeat recent ranges
+    /// in case an earlier ACK was lost (RFC 2018 §4).
+    pub(super) fn update_sack_blocks(&mut self, seq: SeqNum) {
+        if !self.sack_permitted {
+            return;
+        }
+        let mut blocks: Vec<(SeqNum, SeqNum)> = Vec::new();
+        for start in std::iter::once(seq).chain(self.sack_blocks.iter().map(|block| block.0)) {
+            if let Some(run) = self.held_run_at(start)
+                && !blocks.contains(&run)
+            {
+                blocks.push(run);
+            }
+        }
+        blocks.truncate(MAX_SACK_BLOCKS);
+        self.sack_blocks = blocks;
+    }
+
+    /// The run of contiguous data held beyond a gap that includes `seq`.
+    fn held_run_at(&self, seq: SeqNum) -> Option<(SeqNum, SeqNum)> {
+        let end_of = |(&start, data): (&SeqNum, &Vec<u8>)| start + data.len() as u32;
+        let first = self.unordered_packets.range(..=seq).next_back()?;
+        let (mut start, mut end) = (*first.0, end_of(first));
+        if end <= seq {
+            return None;
+        }
+        for entry in self.unordered_packets.range(..start).rev() {
+            if end_of(entry) != start {
+                break;
+            }
+            start = *entry.0;
+        }
+        for entry in self.unordered_packets.range(end..) {
+            if *entry.0 != end {
+                break;
+            }
+            end = end_of(entry);
+        }
+        Some((start, end))
+    }
+
+    /// An ACK has room for four SACK blocks, or three with timestamps.
+    pub(super) fn sack_blocks_to_send(&self) -> &[(SeqNum, SeqNum)] {
+        let room = if self.has_timestamps() {
+            MAX_SACK_BLOCKS - 1
+        } else {
+            MAX_SACK_BLOCKS
+        };
+        &self.sack_blocks[..self.sack_blocks.len().min(room)]
+    }
+
     /// Initializes the timestamp echo from the peer's SYN (`tsval`).
     pub(super) fn accept_timestamps(&mut self, tsval: u32) {
         let now = tokio::time::Instant::now();
@@ -698,7 +763,7 @@ impl Tcb {
     /// Returns the segment at `seq` for retransmission before its timer expires.
     pub(crate) fn take_fast_retransmit(&mut self, seq: SeqNum) -> Option<InflightPacket> {
         let packet = self.inflight_packets.get_mut(&seq)?;
-        if packet.resent {
+        if packet.resent || packet.sacked {
             return None;
         }
         packet.retransmit_count += 1;
@@ -707,22 +772,53 @@ impl Tcb {
         Some(packet.clone())
     }
 
+    /// Ignore blocks outside the flight. Mark fully covered segments as received and infer earlier
+    /// losses from the number of later SACKed ranges or bytes (RFC 6675 §4).
+    pub(crate) fn record_sack_blocks(&mut self, blocks: &[(SeqNum, SeqNum)]) {
+        let Some((&oldest, _)) = self.inflight_packets.first_key_value() else {
+            return;
+        };
+        let in_flight = |&&(start, end): &&(SeqNum, SeqNum)| oldest <= start && start < end && end <= self.seq;
+        let blocks: Vec<_> = blocks.iter().filter(in_flight).collect();
+        if !self.sack_permitted || blocks.is_empty() {
+            return;
+        }
+
+        let runs_needed = self.max_count_for_dup_ack;
+        let bytes_needed = runs_needed.saturating_sub(1).saturating_mul(self.full_segment_len());
+        let (mut runs_after, mut bytes_after, mut in_run) = (0, 0, false);
+        for packet in self.inflight_packets.values_mut().rev() {
+            let end = packet.seq + packet.payload.len() as u32;
+            packet.sacked |= blocks.iter().any(|&&(start, block_end)| start <= packet.seq && end <= block_end);
+            if packet.sacked {
+                runs_after += usize::from(!in_run);
+                bytes_after += packet.payload.len();
+                packet.lost = false;
+            } else if runs_needed > 0 && (runs_after >= runs_needed || bytes_after > bytes_needed) {
+                packet.lost = true;
+            }
+            in_run = packet.sacked;
+        }
+    }
+
     /// Returns lost segments oldest first, up to the recovery limit and the right edge of the
     /// peer's window.
     pub(crate) fn take_lost_segments(&mut self) -> Vec<InflightPacket> {
-        let Some(recovery) = &self.loss_recovery else {
-            return Vec::new();
-        };
         let Some((&oldest, _)) = self.inflight_packets.first_key_value() else {
             return Vec::new();
         };
+        if self.loss_recovery.is_none() && !self.sack_permitted {
+            return Vec::new();
+        }
+        let window = self.max_unacked_bytes.min(self.send_window) as usize;
+        let window = self.loss_recovery.as_ref().map_or(window, |recovery| recovery.window);
         let window_end = oldest + self.send_window;
-        let on_the_wire = self.inflight_packets.values().filter(|p| !p.lost || p.resent);
+        let on_the_wire = self.inflight_packets.values().filter(|p| !p.sacked && (!p.lost || p.resent));
         let mut pipe: usize = on_the_wire.map(|p| p.payload.len()).sum();
         let mut segments = Vec::new();
         for packet in self.inflight_packets.values_mut().filter(|p| p.lost && !p.resent) {
             pipe += packet.payload.len();
-            if pipe > recovery.window || packet.seq + packet.payload.len() as u32 > window_end {
+            if pipe > window || packet.seq + packet.payload.len() as u32 > window_end {
                 break;
             }
             packet.retransmitted = true;
@@ -953,7 +1049,10 @@ impl Tcb {
         if self.send_window > 0 {
             // Treat the whole flight as lost on timeout. Retransmit the oldest segment first and
             // let its ACK start recovery of the rest.
+            // Clear SACK marks too. The peer may have discarded the data and can report any ranges
+            // it still holds (RFC 2018 §8).
             for other in self.inflight_packets.values_mut() {
+                other.sacked = false;
                 other.lost = true;
                 other.resent = other.seq == packet.seq;
             }
@@ -1050,6 +1149,9 @@ impl Timestamps {
     }
 }
 
+/// The SACK blocks that fit in the 40 bytes of TCP options.
+const MAX_SACK_BLOCKS: usize = 4;
+
 /// Slow start after a retransmission timeout (RFC 5681 §3.1).
 #[derive(Debug, Clone)]
 struct LossRecovery {
@@ -1145,6 +1247,8 @@ pub struct InflightPacket {
     sent_at: tokio::time::Instant,
     /// An ACK alone cannot identify which transmission it covers.
     retransmitted: bool,
+    /// The peer selectively acknowledged this segment beyond a gap.
+    sacked: bool,
     lost: bool,
     /// Already retransmitted. A further loss must wait for the timer.
     resent: bool,
@@ -1163,6 +1267,7 @@ impl InflightPacket {
             send_time: now,
             sent_at: now,
             retransmitted: false,
+            sacked: false,
             lost: false,
             resent: false,
             retransmit_count: 0,
@@ -1472,6 +1577,114 @@ mod tests {
         assert_eq!(tcb.rto.current, RTO, "a fast retransmit is no timeout");
         tcb.update_inflight_packet_queue(tcb.get_seq());
         assert_eq!(tcb.rto.srtt, None);
+    }
+
+    fn sack_tcb() -> Tcb {
+        let mut tcb = default_tcb(SeqNum(1000));
+        tcb.permit_sack();
+        tcb
+    }
+
+    /// Processes a segment as the session loop does and returns the resulting ACK's SACK blocks.
+    fn blocks_after(tcb: &mut Tcb, start: u32, end: u32) -> Vec<(u32, u32)> {
+        tcb.add_unordered_packet(SeqNum(start), vec![1; (end - start) as usize]);
+        tcb.acknowledge_unordered_packets();
+        tcb.update_sack_blocks(SeqNum(start));
+        tcb.sack_blocks_to_send().iter().map(|(start, end)| (start.0, end.0)).collect()
+    }
+
+    /// Each block covers a contiguous range. Report the most recently extended range first and
+    /// remove it when the cumulative ACK covers it (RFC 2018 §4).
+    #[test]
+    fn blocks_name_the_runs_beyond_a_gap() {
+        let mut tcb = sack_tcb();
+        assert_eq!(blocks_after(&mut tcb, 1000, 1100), []);
+        assert_eq!(blocks_after(&mut tcb, 1200, 1300), [(1200, 1300)]);
+        assert_eq!(blocks_after(&mut tcb, 1500, 1600), [(1500, 1600), (1200, 1300)]);
+        assert_eq!(blocks_after(&mut tcb, 1300, 1400), [(1200, 1400), (1500, 1600)]);
+        assert_eq!(blocks_after(&mut tcb, 1400, 1500), [(1200, 1600)]);
+        assert_eq!(blocks_after(&mut tcb, 1100, 1200), []);
+
+        let mut unnegotiated = default_tcb(SeqNum(1000));
+        assert_eq!(blocks_after(&mut unnegotiated, 1200, 1300), []);
+    }
+
+    #[test]
+    fn only_the_most_recent_blocks_that_fit_are_reported() {
+        let mut tcb = sack_tcb();
+        for start in [1200, 1400, 1600, 1800] {
+            blocks_after(&mut tcb, start, start + 100);
+        }
+        let blocks = [(2000, 2100), (1800, 1900), (1600, 1700), (1400, 1500)];
+        assert_eq!(blocks_after(&mut tcb, 2000, 2100), blocks);
+        tcb.accept_timestamps(1);
+        assert_eq!(blocks_after(&mut tcb, 2000, 2100), blocks[..3]);
+    }
+
+    /// A connection with `count` segments of 1000 bytes in flight to a peer with that MSS.
+    fn sack_tcb_sending(count: usize) -> (Tcb, SeqNum) {
+        let mut tcb = sack_tcb();
+        tcb.set_peer_mss(1000);
+        let start = tcb.get_seq();
+        for _ in 0..count {
+            tcb.add_inflight_packet(vec![1; 1000]).unwrap();
+        }
+        (tcb, start)
+    }
+
+    /// Takes SACK blocks and returns retransmission offsets, all relative to `start`.
+    fn resent_after(tcb: &mut Tcb, start: SeqNum, blocks: &[(u32, u32)]) -> Vec<u32> {
+        let blocks: Vec<_> = blocks.iter().map(|&(from, to)| (start + from, start + to)).collect();
+        tcb.record_sack_blocks(&blocks);
+        tcb.take_lost_segments().iter().map(|packet| packet.seq.distance(start)).collect()
+    }
+
+    /// With the default threshold, three later SACKed ranges or more than two full segments of
+    /// SACKed data imply loss (RFC 6675 §4). Resend each loss once and skip SACKed segments.
+    #[rstest]
+    #[case::too_little_after(&[(1000, 3000)], &[])]
+    #[case::enough_bytes_after(&[(1000, 4000)], &[0])]
+    #[case::two_gaps(&[(1000, 4000), (5000, 8000)], &[0, 4000])]
+    #[case::part_of_a_segment(&[(1500, 4000)], &[])]
+    #[case::past_what_was_sent(&[(1000, 9000)], &[])]
+    #[case::before_what_is_in_flight(&[(0, 0), (4000, 1000)], &[])]
+    fn segments_the_peer_reports_missing_are_resent_once(#[case] blocks: &[(u32, u32)], #[case] resent: &[u32]) {
+        let (mut tcb, start) = sack_tcb_sending(8);
+        assert_eq!(resent_after(&mut tcb, start, blocks), resent);
+        assert!(resent_after(&mut tcb, start, blocks).is_empty());
+    }
+
+    #[test]
+    fn three_runs_after_a_short_segment_make_it_lost() {
+        let mut tcb = sack_tcb();
+        let start = tcb.get_seq();
+        for _ in 0..6 {
+            tcb.add_inflight_packet(vec![1; 100]).unwrap();
+        }
+        assert!(resent_after(&mut tcb, start, &[(100, 200), (300, 400)]).is_empty());
+        assert_eq!(resent_after(&mut tcb, start, &[(500, 600)]), [0]);
+    }
+
+    /// The segments resent fit the peer's window along with what is still on its way.
+    #[test]
+    fn resent_segments_stay_inside_the_peer_window() {
+        let (mut tcb, start) = sack_tcb_sending(8);
+        tcb.send_window = 4500;
+        assert_eq!(resent_after(&mut tcb, start, &[(1000, 4000), (5000, 8000)]), [0]);
+    }
+
+    /// Clear SACK marks on timeout because the peer may have discarded the data (RFC 2018 §8).
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_forgets_what_the_peer_reported() {
+        let (mut tcb, start) = sack_tcb_sending(4);
+        assert_eq!(resent_after(&mut tcb, start, &[(1000, 4000)]), [0]);
+        assert!(tcb.take_fast_retransmit(start).is_none(), "it is already on its way again");
+
+        tokio::time::advance(RTO).await;
+        assert_eq!(tcb.collect_timed_out_inflight_packet().0.unwrap().seq, start);
+        tcb.acknowledge(start + 1000, None);
+        let resent: Vec<_> = tcb.take_lost_segments().iter().map(|packet| packet.seq.distance(start)).collect();
+        assert_eq!(resent, [1000, 2000]);
     }
 
     /// The echo distinguishes the retransmission from the original, so the RTT sample ends backoff
