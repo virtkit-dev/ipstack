@@ -492,7 +492,15 @@ impl Tcb {
     /// Takes up to `max_bytes` of acknowledged data, in sequence order.
     pub(super) fn take_received(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
         let len = max_bytes.min(self.received.len());
-        (len > 0).then(|| self.received.drain(..len).collect())
+        if len == 0 {
+            return None;
+        }
+        // Copy from the ring buffer in slices to avoid collecting the drain byte by byte.
+        let (front, back) = self.received.as_slices();
+        let front = &front[..len.min(front.len())];
+        let data = [front, &back[..len - front.len()]].concat();
+        self.received.drain(..len);
+        Some(data)
     }
 
     /// Number of acknowledged bytes still waiting for handoff to the reader.
