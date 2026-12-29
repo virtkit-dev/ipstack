@@ -8,10 +8,8 @@ use crate::{
 use atomic_waker::AtomicWaker;
 use etherparse::{IpNumber, Ipv4Header, Ipv6FlowLabel, TcpHeader, TcpOptionElement};
 use std::{
-    future::Future,
     io::ErrorKind::{BrokenPipe, ConnectionRefused, ConnectionReset, InvalidInput, UnexpectedEof},
     net::SocketAddr,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -36,7 +34,10 @@ pub struct TcpConfig {
     pub last_ack_timeout: Duration,
     /// Unused; retained for API compatibility. `CLOSE_WAIT` remains open until shutdown or drop.
     pub close_wait_timeout: Duration,
-    /// Timeout for TCP connections. Default is 60 seconds.
+    /// Idle timeout since the last packet from the peer. Defaults to 60 seconds.
+    /// [`Self::max_retransmit_count`] limits unanswered segments and window probes. The idle
+    /// timeout skips `CLOSE_WAIT` because the peer has finished sending. [`Self::two_msl`] limits
+    /// `TIME_WAIT` separately.
     pub timeout: Duration,
     /// Timeout for the TIME_WAIT state. Default is 2 seconds.
     pub two_msl: Duration,
@@ -165,7 +166,6 @@ pub struct IpStackTcpStream {
     shutdown: Arc<ShutdownSignal>,
     write_notify: Arc<AtomicWaker>,
     destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
-    timeout: Pin<Box<tokio::time::Sleep>>,
     data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     data_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     read_notify: Arc<AtomicWaker>,
@@ -242,7 +242,6 @@ impl IpStackTcpStream {
         let (stream_sender, stream_receiver) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
         let data_channel_len = config.read_buffer_size.div_ceil(READ_CHUNK).max(1);
         let (data_tx, data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(data_channel_len);
-        let deadline = tokio::time::Instant::now() + config.timeout;
 
         let mut stream = IpStackTcpStream {
             src_addr,
@@ -254,7 +253,6 @@ impl IpStackTcpStream {
             shutdown: Arc::new(ShutdownSignal::default()),
             write_notify: Arc::new(AtomicWaker::new()),
             destroy_messenger,
-            timeout: Box::pin(tokio::time::sleep_until(deadline)),
             data_tx,
             data_rx,
             read_notify: Arc::new(AtomicWaker::new()),
@@ -273,11 +271,6 @@ impl IpStackTcpStream {
 
         stream.spawn_tasks()?;
         Ok(stream)
-    }
-
-    fn reset_timeout(&mut self) {
-        let deadline = tokio::time::Instant::now() + self.config.timeout;
-        self.timeout.as_mut().reset(deadline);
     }
 
     pub(crate) fn network_tuple(&self) -> NetworkTuple {
@@ -329,8 +322,6 @@ impl AsyncRead for IpStackTcpStream {
             return Poll::Ready(Ok(()));
         }
 
-        let network_tuple = self.network_tuple();
-
         // Register before checking state so a concurrent close cannot miss this reader.
         self.read_notify.register(cx.waker());
         let (state, aborted) = {
@@ -365,25 +356,6 @@ impl AsyncRead for IpStackTcpStream {
             return Poll::Ready(Ok(()));
         }
 
-        // handle timeout
-        if matches!(Pin::new(&mut self.timeout).poll(cx), Poll::Ready(_)) {
-            {
-                let mut tcb = self.tcb.lock().unwrap();
-                let (seq, ack) = (tcb.get_seq().0, tcb.get_ack().0);
-                let l_info = LocalInfo(seq, ack);
-                log::debug!("{network_tuple} {state:?}: [poll_read] {l_info}, session timeout reached, closing forcefully...");
-                let sender = &self.up_packet_sender;
-                write_packet_to_device(sender, network_tuple, &tcb, None, TcpFlags::ACK | TcpFlags::RST, None, None)?;
-                tcb.change_state(TcpState::Closed);
-                let state = tcb.get_state();
-                log::debug!("{network_tuple} {state:?}: [poll_read] {l_info}, session notified to close");
-            }
-            self.shutdown.complete();
-
-            return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::TimedOut)));
-        }
-        self.reset_timeout();
-
         // read data from channel
         match self.data_rx.poll_recv(cx) {
             Poll::Ready(Some(data)) => {
@@ -406,9 +378,8 @@ impl AsyncRead for IpStackTcpStream {
 }
 
 impl AsyncWrite for IpStackTcpStream {
-    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let nt = self.network_tuple();
-        self.reset_timeout();
 
         // Register before checking readiness so a concurrent ACK cannot miss this writer.
         self.write_notify.register(cx.waker());
@@ -719,6 +690,7 @@ async fn tcp_main_logic_loop(
     }
 
     let tcb_clone = tcb.clone();
+    let mut idle_deadline = idle_deadline_after(config.timeout);
 
     async fn task_wait_to_close(tcb: TcbPtr, exit_notifier: tokio::sync::mpsc::Sender<()>, nt: NetworkTuple, two_msl: Duration) {
         loop {
@@ -762,6 +734,26 @@ async fn tcp_main_logic_loop(
                 let mut tcb = tcb.lock().unwrap();
                 extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify)?;
                 continue;
+            }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                let mut tcb = tcb.lock().unwrap();
+                let (state, timeout) = (tcb.get_state(), config.timeout);
+                // While a segment or a probe awaits its answer, the retransmission limit decides.
+                let awaiting_answer = tcb.get_retransmission_deadline().is_some();
+                if awaiting_answer || matches!(state, TcpState::CloseWait | TcpState::TimeWait) {
+                    idle_deadline = idle_deadline_after(timeout);
+                    continue;
+                }
+                if state != TcpState::Closed {
+                    log::warn!("{network_tuple} {state:?}: no packets received for {timeout:?}, resetting the session");
+                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK | TcpFlags::RST, None, None)?;
+                    tcb.abort();
+                }
+                drop(tcb);
+                shutdown.complete();
+                write_notify.wake();
+                read_notify.wake();
+                break;
             }
             _ = wait_retransmission_deadline(&tcb, &arm_notify) => {
                 // Either a deadline passed or the queue just reopened, so ask once who is overdue.
@@ -837,6 +829,8 @@ async fn tcp_main_logic_loop(
             read_notify.wake();
             break;
         };
+
+        idle_deadline = idle_deadline_after(config.timeout);
 
         let payload = network_packet.payload.take().unwrap_or_default();
         let TransportHeader::Tcp(tcp_header) = network_packet.transport_header() else {
@@ -1271,6 +1265,13 @@ fn handle_ack_packet(
     Ok(())
 }
 
+/// If the idle deadline overflows the clock, use 365 days as a stand-in for no timeout.
+fn idle_deadline_after(timeout: Duration) -> tokio::time::Instant {
+    const NEVER: Duration = Duration::from_secs(60 * 60 * 24 * 365);
+    let now = tokio::time::Instant::now();
+    now.checked_add(timeout).unwrap_or(now + NEVER)
+}
+
 /// Wait for the connection's retransmission deadline, which RFC 6298 §5.6 sets after every
 /// backoff and §5.4 acts on by retransmitting the earliest unacknowledged segment. A connection with nothing
 /// outstanding has no deadline, so it waits for `arm_notify` to say a segment reopened the inflight
@@ -1501,7 +1502,7 @@ mod tests {
     use super::*;
     use crate::stream::tcb::{MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_UNACK, READ_BUFFER_SIZE, RTO};
     use rstest::rstest;
-    use std::task::Waker;
+    use std::{pin::Pin, task::Waker};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const PEER: &str = "10.0.0.2:12345";
@@ -1923,7 +1924,6 @@ mod tests {
 
         assert!(advance(just_before(BACKOFF[MAX_RETRANSMIT_COUNT - 1]), &mut up_rx).await.is_none());
 
-        stream.reset_timeout();
         let (reader_woken, reader_waker) = recording_waker();
         let mut read_cx = Context::from_waker(&reader_waker);
         let mut bytes = [0; 1];
@@ -2564,7 +2564,6 @@ mod tests {
         assert!(advance(just_before(BACKOFF[MAX_RETRANSMIT_COUNT - 1]), &mut up_rx).await.is_none());
 
         // Leave both halves waiting immediately before the final timeout closes the connection.
-        stream.reset_timeout();
         let (reader_woken, reader_waker) = recording_waker();
         let mut read_cx = Context::from_waker(&reader_waker);
         let mut bytes = [0; 1];
@@ -3353,6 +3352,76 @@ mod tests {
         assert!(matches!(Pin::new(&mut stream).poll_shutdown(&mut shutdown_cx), Poll::Ready(Ok(()))));
         assert_eq!(stream.tcb.lock().unwrap().get_state(), TcpState::Closed);
         assert_eq!(destroy_rx.try_recv(), Ok(()));
+    }
+
+    /// The session times out even if nobody polls the stream. Reads still return queued data before
+    /// the error.
+    #[tokio::test(start_paused = true)]
+    async fn idle_session_is_reset_with_nobody_polling_it() {
+        let (destroy_tx, mut destroy_rx) = tokio::sync::oneshot::channel();
+        let (mut stream, mut up_rx, local_seq) = established_with_destroy(Some(destroy_tx)).await;
+        let data = peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, b"hello");
+        stream.stream_sender().send(data).unwrap();
+        written(&mut up_rx).await;
+
+        assert!(advance(TIMEOUT - Duration::from_secs(1), &mut up_rx).await.is_none());
+        let reset = advance(Duration::from_secs(1), &mut up_rx).await.expect("no reset at the timeout");
+        assert!(tcp_header_of(&reset).rst);
+        assert_eq!(tcp_header_of(&reset).sequence_number, local_seq);
+        assert_eq!(destroy_rx.try_recv(), Ok(()));
+
+        let mut output = Vec::new();
+        let error = stream.read_to_end(&mut output).await.unwrap_err();
+        assert_eq!((output.as_slice(), error.kind()), (&b"hello"[..], ConnectionReset));
+    }
+
+    /// Incoming packets restart the idle timer. Local reads and writes leave it unchanged.
+    #[tokio::test(start_paused = true)]
+    async fn only_packets_from_the_peer_postpone_the_idle_timeout() {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        let half = TIMEOUT / 2;
+        assert!(advance(half, &mut up_rx).await.is_none());
+        stream.stream_sender().send(peer_ack(1001, local_seq)).unwrap();
+        written(&mut up_rx).await;
+
+        assert!(advance(half, &mut up_rx).await.is_none());
+        let (_, waker) = recording_waker();
+        let mut storage = [0; 16];
+        let mut read = tokio::io::ReadBuf::new(&mut storage);
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut Context::from_waker(&waker), &mut read)
+                .is_pending()
+        );
+        assert_eq!(stream.tcb.lock().unwrap().get_state(), TcpState::Established);
+
+        let reset = advance(half, &mut up_rx).await.expect("no reset at the timeout");
+        assert!(tcp_header_of(&reset).rst);
+    }
+
+    /// Probe backoff can reach the idle timeout. A peer that keeps answering with a zero window is
+    /// still active.
+    #[tokio::test(start_paused = true)]
+    async fn peer_answering_zero_window_probes_is_not_idle() {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        let peer = stream.stream_sender();
+        peer.send(peer_segment(1001, local_seq, TcpFlags::ACK, 0, &[])).unwrap();
+        written(&mut up_rx).await;
+        let (_, waker) = recording_waker();
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut Context::from_waker(&waker), b"held")
+                .is_pending()
+        );
+
+        for _ in 0..(TIMEOUT * 10).as_secs() {
+            if let Some(probe) = advance(Duration::from_secs(1), &mut up_rx).await {
+                assert!(!tcp_header_of(&probe).rst, "a peer answering probes was reset");
+                peer.send(peer_segment(1001, local_seq, TcpFlags::ACK, 0, &[])).unwrap();
+                written(&mut up_rx).await;
+            }
+        }
+        assert_eq!(stream.tcb.lock().unwrap().get_state(), TcpState::Established);
     }
 
     #[tokio::test(start_paused = true)]
