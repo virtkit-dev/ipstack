@@ -69,7 +69,7 @@ pub(crate) struct Tcb {
     seq: SeqNum,
     ack: SeqNum,
     mtu: u16,
-    /// The largest segment the peer announced in the MSS option of its SYN, unbounded without one.
+    /// Peer MSS. No limit applies here until `set_peer_mss` sets the advertised or default value.
     peer_mss: u16,
     last_received_ack: SeqNum,
     snd_wl1: SeqNum,

@@ -244,9 +244,10 @@ impl IpStackTcpStream {
         );
         tcb.set_rto_bounds(config.min_rto, config.max_rto);
         // Like the window scale, the MSS option is read only from a segment carrying SYN.
-        if let Some(mss) = offered.max_segment_size {
-            tcb.set_peer_mss(mss);
-        }
+        // If the SYN omits MSS, use the minimum each IP version requires hosts to accept (RFC 9293
+        // §3.7.1).
+        let default_mss = if dst_addr.is_ipv4() { 536 } else { 1220 };
+        tcb.set_peer_mss(offered.max_segment_size.unwrap_or(default_mss));
         if let Some((tsval, _)) = offered.timestamp {
             tcb.accept_timestamps(tsval);
         }
@@ -2461,12 +2462,16 @@ mod tests {
     /// RFC 9293 §3.7.1: a segment never carries more payload than the MSS the peer announced in its
     /// SYN, and an announced MSS below 88 (Linux's TCP_MIN_MSS) is read as 88.
     #[rstest]
-    #[case(600, 600)]
-    #[case(100, 100)]
-    #[case::clamped_to_min_mss(40, 88)]
+    #[case(Some(600), 600)]
+    #[case(Some(100), 100)]
+    #[case::clamped_to_min_mss(Some(40), 88)]
+    #[case::not_announced(None, 536)]
     #[tokio::test]
-    async fn segments_stay_within_the_peers_mss(#[case] announced: u16, #[case] expected: usize) {
-        let (mut stream, syn_ack, mut up_rx) = open(u16::MAX, &[TcpOptionElement::MaximumSegmentSize(announced)]).await;
+    async fn segments_stay_within_the_peers_mss(#[case] announced: Option<u16>, #[case] expected: usize) {
+        let (mut stream, syn_ack, mut up_rx) = {
+            let options: Vec<_> = announced.map(TcpOptionElement::MaximumSegmentSize).into_iter().collect();
+            open(u16::MAX, &options).await
+        };
         let peer_seq = SeqNum(syn_ack.acknowledgment_number);
         feed(&stream, &syn_ack, peer_seq, u16::MAX, &[1; 4]);
         up_rx.recv().await.unwrap();
@@ -2477,7 +2482,7 @@ mod tests {
             Poll::Ready(Ok(n)) => n,
             other => panic!("the write did not complete: {other:?}"),
         };
-        assert_eq!(written, expected, "peer MSS {announced}: wrong write size");
+        assert_eq!(written, expected, "peer MSS {announced:?}: wrong write size");
         assert_eq!(up_rx.recv().await.unwrap().payload.map(|p| p.len()), Some(expected));
     }
 
@@ -2521,7 +2526,7 @@ mod tests {
     /// one waits for an ACK instead of sending past it.
     #[tokio::test]
     async fn writer_stops_at_the_right_edge_of_the_peer_window() {
-        let (mut stream, syn_ack, mut up_rx) = open(2000, &[]).await;
+        let (mut stream, syn_ack, mut up_rx) = open(2000, &[TcpOptionElement::MaximumSegmentSize(1460)]).await;
         let peer_seq = SeqNum(syn_ack.acknowledgment_number);
         feed(&stream, &syn_ack, peer_seq, 2000, &[1; 4]);
         up_rx.recv().await.unwrap();
