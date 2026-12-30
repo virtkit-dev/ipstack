@@ -85,6 +85,8 @@ pub(crate) struct Tcb {
     persist_probe: Option<PersistProbe>,
     time_wait_deadline: Option<tokio::time::Instant>,
     unordered_packets: BTreeMap<SeqNum, Vec<u8>>,
+    /// Start and end of each contiguous range of `unordered_packets`.
+    held_ranges: BTreeMap<SeqNum, SeqNum>,
     unordered_fin_seq: Option<SeqNum>,
     received: VecDeque<u8>,
     /// Last advertised receive window in bytes, as decoded by the peer.
@@ -164,6 +166,7 @@ impl Tcb {
             persist_probe: None,
             time_wait_deadline: None,
             unordered_packets: BTreeMap::new(),
+            held_ranges: BTreeMap::new(),
             unordered_fin_seq: None,
             received: VecDeque::new(),
             announced_window: Cell::new(0),
@@ -211,7 +214,7 @@ impl Tcb {
         }
         let mut blocks: Vec<(SeqNum, SeqNum)> = Vec::new();
         for start in std::iter::once(seq).chain(self.sack_blocks.iter().map(|block| block.0)) {
-            if let Some(run) = self.held_run_at(start)
+            if let Some(run) = self.held_range_at(start)
                 && !blocks.contains(&run)
             {
                 blocks.push(run);
@@ -221,27 +224,25 @@ impl Tcb {
         self.sack_blocks = blocks;
     }
 
-    /// The run of contiguous data held beyond a gap that includes `seq`.
-    fn held_run_at(&self, seq: SeqNum) -> Option<(SeqNum, SeqNum)> {
-        let end_of = |(&start, data): (&SeqNum, &Vec<u8>)| start + data.len() as u32;
-        let first = self.unordered_packets.range(..=seq).next_back()?;
-        let (mut start, mut end) = (*first.0, end_of(first));
-        if end <= seq {
-            return None;
+    /// The contiguous range of buffered data that includes `seq`.
+    fn held_range_at(&self, seq: SeqNum) -> Option<(SeqNum, SeqNum)> {
+        let (&start, &end) = self.held_ranges.range(..=seq).next_back()?;
+        (seq < end).then_some((start, end))
+    }
+
+    /// Buffers bytes that are not held yet, and joins them to the adjacent ranges.
+    fn hold(&mut self, seq: SeqNum, bytes: Vec<u8>) {
+        let (mut start, mut end) = (seq, seq + bytes.len() as u32);
+        self.unordered_packets.insert(seq, bytes);
+        if let Some((&previous, &previous_end)) = self.held_ranges.range(..seq).next_back()
+            && previous_end == seq
+        {
+            start = previous;
         }
-        for entry in self.unordered_packets.range(..start).rev() {
-            if end_of(entry) != start {
-                break;
-            }
-            start = *entry.0;
+        if let Some(next_end) = self.held_ranges.remove(&end) {
+            end = next_end;
         }
-        for entry in self.unordered_packets.range(end..) {
-            if *entry.0 != end {
-                break;
-            }
-            end = end_of(entry);
-        }
-        Some((start, end))
+        self.held_ranges.insert(start, end);
     }
 
     /// An ACK has room for four SACK blocks, or three with timestamps.
@@ -376,7 +377,7 @@ impl Tcb {
             None => seq,
         };
         if missing_from == seq && self.unordered_packets.range(seq..end).next().is_none() {
-            self.unordered_packets.insert(seq, buf);
+            self.hold(seq, buf);
             return accepted;
         }
         let mut missing = Vec::new();
@@ -391,7 +392,7 @@ impl Tcb {
         }
         for (from, to) in missing {
             let bytes = buf[from.distance(seq) as usize..to.distance(seq) as usize].to_vec();
-            self.unordered_packets.insert(from, bytes);
+            self.hold(from, bytes);
         }
         accepted
     }
@@ -406,6 +407,7 @@ impl Tcb {
         if self.unordered_fin_seq == Some(self.ack) {
             self.unordered_fin_seq = None;
             self.unordered_packets.clear();
+            self.held_ranges.clear();
             self.increase_ack();
             true
         } else {
@@ -462,6 +464,15 @@ impl Tcb {
                 }
             } else {
                 break; // no more packets to extract
+            }
+        }
+
+        while let Some((&start, &end)) = self.held_ranges.first_key_value()
+            && start < self.ack
+        {
+            self.held_ranges.remove(&start);
+            if end > self.ack {
+                self.held_ranges.insert(self.ack, end);
             }
         }
 
@@ -1630,6 +1641,29 @@ mod tests {
 
         let mut unnegotiated = default_tcb(SeqNum(1000));
         assert_eq!(blocks_after(&mut unnegotiated, 1200, 1300), []);
+    }
+
+    /// The ranges stay equal to what the buffered segments cover, whatever the order they arrive in.
+    #[test]
+    fn held_ranges_match_the_buffered_segments() {
+        let mut tcb = window_tcb(u16::MAX, None, 10_000);
+        // A fixed sequence of overlapping segments that leaves and fills gaps.
+        for step in 0..400u32 {
+            let (start, len) = (step * 7919 % 4000, 1 + step * 31 % 90);
+            tcb.add_unordered_packet(SeqNum(1000 + start), vec![1; len as usize]);
+            tcb.acknowledge_unordered_packets();
+
+            let mut covered: Vec<(SeqNum, SeqNum)> = Vec::new();
+            for (&start, bytes) in &tcb.unordered_packets {
+                let end = start + bytes.len() as u32;
+                match covered.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => covered.push((start, end)),
+                }
+            }
+            let held: Vec<_> = tcb.held_ranges.iter().map(|(&start, &end)| (start, end)).collect();
+            assert_eq!(held, covered, "after step {step}");
+        }
     }
 
     #[test]
