@@ -496,6 +496,11 @@ impl Tcb {
         Some(data)
     }
 
+    /// Discards the acknowledged bytes not yet read and releases the receive buffer.
+    pub(super) fn discard_received(&mut self) {
+        self.received = VecDeque::new();
+    }
+
     /// Number of acknowledged bytes still waiting for handoff to the reader.
     pub(super) fn received_len(&self) -> usize {
         self.received.len()

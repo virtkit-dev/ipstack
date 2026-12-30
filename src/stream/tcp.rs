@@ -361,7 +361,7 @@ impl AsyncRead for IpStackTcpStream {
             let data = {
                 let this = self.as_mut().get_mut();
                 let mut tcb = this.tcb.lock().unwrap();
-                this.data_rx.try_recv().ok().or_else(|| tcb.take_received(usize::MAX))
+                this.data_rx.try_recv().ok().or_else(|| tcb.take_received(buf.remaining()))
             };
             if let Some(data) = data {
                 let len = std::cmp::min(buf.remaining(), data.len());
@@ -604,7 +604,7 @@ impl Drop for IpStackTcpStream {
                     let unread = tcb.received_len() > 0 || !self.data_rx.is_empty() || !self.temp_read_buffer.is_empty();
                     // Unread acknowledged bytes are unreachable once the stream drops; free them
                     // now so the farewell packet and closing handshake see an open receive window.
-                    tcb.take_received(usize::MAX);
+                    tcb.discard_received();
                     let abandoned = match tcb.get_state() {
                         TcpState::SynReceived | TcpState::Established => true,
                         // After the peer's FIN, reset only for unread or unacknowledged data.
@@ -1467,7 +1467,7 @@ fn hand_over_received(tcb: &mut Tcb, network_tuple: NetworkTuple, data_tx: &toki
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => break,
             Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
                 // The stream was dropped; discard unreachable data so the closing handshake can finish.
-                tcb.take_received(usize::MAX);
+                tcb.discard_received();
             }
         }
     }
@@ -2654,6 +2654,40 @@ mod tests {
         let mut received = [0; 4];
         stream.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"data");
+    }
+
+    /// After a FIN, a small read must leave the rest of the upload in the receive buffer. Otherwise,
+    /// each later read shifts all the bytes that remain.
+    #[tokio::test(start_paused = true)]
+    async fn a_small_read_after_the_peer_fin_takes_only_what_it_returns() {
+        const LEN: usize = 200_000;
+        let config = TcpConfig {
+            read_buffer_size: 1 << 20,
+            ..TcpConfig::default()
+        };
+        let (mut stream, mut up_rx, local_seq) = established_with(None, config).await;
+        let upload: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        // Reserve every channel slot so the session keeps the upload in the receive buffer.
+        let slots = stream.data_tx.clone();
+        let slots = slots.try_reserve_many(slots.capacity()).unwrap();
+        for (index, chunk) in upload.chunks(1000).enumerate() {
+            let segment = peer_segment(1001 + index as u32 * 1000, local_seq, TcpFlags::ACK, u16::MAX, chunk);
+            stream.stream_sender().send(segment).unwrap();
+        }
+        let fin = peer_segment(1001 + LEN as u32, local_seq, TcpFlags::ACK | TcpFlags::FIN, u16::MAX, &[]);
+        stream.stream_sender().send(fin).unwrap();
+        // Wait for the session task to process every segment.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        written(&mut up_rx).await;
+        drop(slots);
+
+        let mut buffer = [0; 1000];
+        for chunk in upload.chunks(1000) {
+            stream.read_exact(&mut buffer).await.unwrap();
+            assert_eq!(buffer, chunk);
+            assert!(stream.temp_read_buffer.is_empty());
+        }
+        assert_eq!(stream.read(&mut buffer).await.unwrap(), 0);
     }
 
     /// Read all acknowledged bytes in order after FIN or RST, even when the transfer spans more
