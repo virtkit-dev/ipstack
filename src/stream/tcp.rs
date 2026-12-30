@@ -57,7 +57,9 @@ pub struct TcpConfig {
     /// Maximum timeout for both estimates and backoff. Defaults to 60 seconds and is raised to at
     /// least the initial `rto`.
     pub max_rto: std::time::Duration,
-    /// R2, the transmission count of one segment at which the connection closes.
+    /// The connection closes when the retransmission timer of one segment expires this many times.
+    /// Retransmissions triggered by duplicate or selective ACKs do not count. While the peer keeps
+    /// its window closed, only unanswered probes count.
     pub max_retransmit_count: usize,
     /// TCP options
     pub options: Option<Vec<TcpOptions>>,
@@ -860,8 +862,8 @@ async fn tcp_main_logic_loop(
                 let (fin_seq, fin_exhausted) = tcb.collect_timed_out_inflight_fin();
                 let (probe_seq, probe_exhausted) = tcb.collect_timed_out_persist_probe();
                 if packets_exhausted || syn_exhausted || fin_exhausted || probe_exhausted {
-                    // RFC 9293 §3.8.3: R2 transmissions of the same segment close the connection.
-                    log::warn!("{network_tuple} segment reached R2 transmissions, closing session");
+                    // RFC 9293 §3.8.3: close the connection at the retransmission or probe limit.
+                    log::warn!("{network_tuple} retransmission or probe limit reached, closing session");
                     // A peer missing data can challenge an in-window RST beyond its last ACK (RFC
                     // 5961 §3.2). In SYN-RECEIVED, a peer that received the SYN-ACK expects the
                     // next sequence number.
@@ -3111,9 +3113,9 @@ mod tests {
         assert!(stream.tcb.lock().unwrap().is_inflight_queue_empty());
     }
 
-    /// RFC 5681 §2 / §3.2 & Karn's algorithm: data segments, window updates, and keepalives are not
-    /// counted as duplicate ACKs; Fast Retransmit fires once on the 3rd duplicate ACK and
-    /// increments `retransmit_count` so Karn's algorithm does not collapse backed-off RTO.
+    /// Data segments, window updates and keepalives do not count as duplicate ACKs. The third
+    /// duplicate ACK triggers one retransmission. Without timestamps, the retransmitted segment gives no
+    /// round-trip sample, so the current backoff stays in place (RFC 5681 §3.2, RFC 6298 §3).
     #[tokio::test(start_paused = true)]
     async fn fast_retransmit_fires_once_ignores_non_dup_acks_and_preserves_backoff() {
         let (mut stream, mut up_rx, mut local_seq) = established().await;

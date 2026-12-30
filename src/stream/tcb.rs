@@ -21,8 +21,9 @@ pub(super) const MIN_RTO: std::time::Duration = std::time::Duration::from_millis
 /// Ceiling on the backed-off retransmission timeout; RFC 6298 §2.5 permits one of at least 60 seconds
 pub(super) const MAX_RTO: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// R2, the transmission count at which the connection closes. Seven reaches 123 seconds against
-/// RFC 9293 §3.8.3's SHLD-11 of at least 100.
+/// Close the connection when the retransmission timer of one segment expires this many times (R2 in
+/// RFC 9293 §3.8.3). With an initial timeout of one second and a maximum of 60 seconds, seven
+/// expirations take 123 seconds. A shorter measured timeout can reduce this period.
 pub(super) const MAX_RETRANSMIT_COUNT: usize = 7;
 
 /// Maximum window scale shift count, which RFC 7323 §2.3 limits to 14 for a maximum window of 1 GiB
@@ -768,15 +769,16 @@ impl Tcb {
         (oldest.seq + oldest.payload.len() as u32 <= ack).then(|| oldest.sent_at.elapsed())
     }
 
-    /// Returns the segment at `seq` for retransmission before its timer expires.
+    /// Returns the segment at `seq` for retransmission before its timer expires, and restarts the
+    /// timer. The retry count does not change.
     pub(crate) fn take_fast_retransmit(&mut self, seq: SeqNum) -> Option<InflightPacket> {
         let packet = self.inflight_packets.get_mut(&seq)?;
         if packet.resent || packet.sacked {
             return None;
         }
-        packet.retransmit_count += 1;
         packet.retransmitted = true;
         packet.resent = true;
+        packet.send_time = tokio::time::Instant::now();
         Some(packet.clone())
     }
 
@@ -954,7 +956,7 @@ impl Tcb {
     }
 
     /// Returns the unacknowledged SYN|ACK sequence number if its RTO elapsed, or `exhausted = true`
-    /// once R2 transmissions are reached.
+    /// once the timer has expired `max_retransmit_count` times.
     #[must_use]
     pub(crate) fn collect_timed_out_inflight_syn(&mut self) -> (Option<SeqNum>, bool) {
         if self.state != TcpState::SynReceived {
@@ -977,8 +979,8 @@ impl Tcb {
     }
 
     /// Returns the unacknowledged FIN sequence number if its RTO elapsed, or `exhausted = true`
-    /// once R2 transmissions are reached with an open window (or `max_retransmit_count`
-    /// unanswered zero-window probes pass). Answered zero-window probes never exhaust R2.
+    /// once the timer has expired `max_retransmit_count` times with an open window, or the same
+    /// number of zero-window probes got no answer. Answered probes never reach the limit.
     #[must_use]
     pub(crate) fn collect_timed_out_inflight_fin(&mut self) -> (Option<SeqNum>, bool) {
         if !matches!(self.state, TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck) {
@@ -1029,8 +1031,8 @@ impl Tcb {
     }
 
     #[must_use]
-    /// The earliest segment if its deadline has passed, and whether it reached R2, the transmission
-    /// count RFC 9293 §3.8.3 closes the connection at. At R2 the segment is `None`.
+    /// Returns the oldest outstanding segment when its timer expires, or `(None, true)` when the
+    /// limit that closes the connection is reached.
     pub(crate) fn collect_timed_out_inflight_packet(&mut self) -> (Option<InflightPacket>, bool) {
         let Some(packet) = self.inflight_packets.values_mut().next() else {
             return (None, false);
@@ -1679,6 +1681,35 @@ mod tests {
         let (mut tcb, start) = sack_tcb_sending(8);
         tcb.send_window = 4500;
         assert_eq!(resent_after(&mut tcb, start, &[(1000, 4000), (5000, 8000)]), [0]);
+    }
+
+    /// An early retransmission restarts the timer without reducing the number of timer retries
+    /// available.
+    #[rstest]
+    #[case::duplicate_acks(false)]
+    #[case::selective_acks(true)]
+    #[tokio::test(start_paused = true)]
+    async fn an_early_retransmission_restarts_the_timer_and_uses_no_retry(#[case] selective: bool) {
+        let (mut tcb, start) = sack_tcb_sending(4);
+        tokio::time::advance(RTO - Duration::from_millis(1)).await;
+        if selective {
+            assert_eq!(resent_after(&mut tcb, start, &[(1000, 4000)]), [0]);
+        } else {
+            assert_eq!(tcb.take_fast_retransmit(start).unwrap().seq, start);
+        }
+        tokio::time::advance(RTO - Duration::from_millis(1)).await;
+        assert!(
+            matches!(tcb.collect_timed_out_inflight_packet(), (None, false)),
+            "the timer fired or the limit was reached before the new deadline"
+        );
+        for _ in 1..MAX_RETRANSMIT_COUNT {
+            tokio::time::advance(MAX_RTO).await;
+            let (packet, exhausted) = tcb.collect_timed_out_inflight_packet();
+            assert_eq!(packet.map(|p| p.seq), Some(start));
+            assert!(!exhausted);
+        }
+        tokio::time::advance(MAX_RTO).await;
+        assert!(matches!(tcb.collect_timed_out_inflight_packet(), (None, true)));
     }
 
     /// Clear SACK marks on timeout because the peer may have discarded the data (RFC 2018 §8).
