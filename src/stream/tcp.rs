@@ -2723,14 +2723,14 @@ mod tests {
         tcb.acknowledge_unordered_packets();
         hand_over_received(&mut tcb, nt, &data_tx, &read_notify);
         assert_eq!(tcb.get_ack(), SeqNum(2500));
-        assert_eq!(tcb.get_available_read_buffer_size(), READ_BUFFER_SIZE - 500);
+        assert_eq!(tcb.get_recv_window_size(), READ_BUFFER_SIZE - 500);
 
         // Reading the first chunk frees a slot for the tail.
         let first = data_rx.recv().await.unwrap();
         assert_eq!(first.len(), 1000);
         hand_over_received(&mut tcb, nt, &data_tx, &read_notify);
         assert_eq!(tcb.get_ack(), SeqNum(2500));
-        assert_eq!(tcb.get_available_read_buffer_size(), READ_BUFFER_SIZE);
+        assert_eq!(tcb.get_recv_window_size(), READ_BUFFER_SIZE);
     }
 
     /// A multi-segment upload reaches `read_to_end` whole, whether the peer's FIN arrives on its
@@ -5178,6 +5178,32 @@ mod tests {
         assert_eq!(pkt.payload.as_deref(), Some(&b"ok"[..]));
     }
 
+    /// The stack accepts the rest of the advertised window even when the first segment is missing.
+    #[tokio::test(start_paused = true)]
+    async fn out_of_order_data_fills_the_whole_window() {
+        let config = TcpConfig {
+            read_buffer_size: 10_000,
+            ..TcpConfig::default()
+        };
+        let (mut stream, mut up_rx, local_seq) = established_with(None, config).await;
+        let segment = |index: u32| peer_segment(1001 + index * 1000, local_seq, TcpFlags::ACK, u16::MAX, &[index as u8; 1000]);
+        for index in 1..10 {
+            stream.stream_sender().send(segment(index)).unwrap();
+            let ack = up_rx.recv().await.unwrap();
+            let header = tcp_header_of(&ack);
+            assert_eq!((header.acknowledgment_number, header.window_size), (1001, 10_000));
+        }
+        // The next segment starts at the right edge of the window.
+        stream.stream_sender().send(segment(10)).unwrap();
+        assert_eq!(acks(&mut up_rx).await, [1001]);
+
+        stream.stream_sender().send(segment(0)).unwrap();
+        assert_eq!(acks(&mut up_rx).await[0], 11_001);
+        let mut received = vec![0; 10_000];
+        stream.read_exact(&mut received).await.unwrap();
+        assert!(received.chunks(1000).zip(0u8..).all(|(chunk, index)| chunk == [index; 1000]));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn overlapping_out_of_order_segments_do_not_exhaust_window_or_corrupt_data() {
         let config = TcpConfig {
@@ -5200,15 +5226,15 @@ mod tests {
             .unwrap();
         let ack1 = up_rx.recv().await.unwrap();
         assert_eq!(tcp_header_of(&ack1).acknowledgment_number, 1001);
-        assert_eq!(tcp_header_of(&ack1).window_size, 3400);
+        assert_eq!(tcp_header_of(&ack1).window_size, 4000);
 
-        // Shorter retransmission at same seq [1200, 1300) and overlapping segments at distinct keys
-        // must not overwrite [1200, 1800) or shrink the advertised window below 3400.
+        // A shorter retransmission or an overlapping segment must preserve bytes 1200 to 1799 and the
+        // 4000-byte window.
         sender
             .send(peer_segment(1200, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &[0xAA; 100]))
             .unwrap();
         let ack2 = up_rx.recv().await.unwrap();
-        assert_eq!(tcp_header_of(&ack2).window_size, 3400);
+        assert_eq!(tcp_header_of(&ack2).window_size, 4000);
 
         for start in [1200u32, 1250, 1300, 1350, 1400, 1450, 1500] {
             sender
@@ -5221,7 +5247,7 @@ mod tests {
                 ))
                 .unwrap();
             let ack = up_rx.recv().await.unwrap();
-            assert_eq!(tcp_header_of(&ack).window_size, 3400);
+            assert_eq!(tcp_header_of(&ack).window_size, 4000);
         }
 
         // Fill the gap [1001, 1200) -> full 799 bytes arrive intact.

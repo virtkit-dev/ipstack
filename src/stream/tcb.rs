@@ -343,7 +343,7 @@ impl Tcb {
             let received = self.ack.distance(seq) as usize;
             if received >= buf.len() {
                 if received == buf.len() {
-                    return self.get_available_read_buffer_size() > 0;
+                    return self.get_recv_window_size() > 0;
                 }
                 #[rustfmt::skip]
                 log::warn!("{:?}: Received packet seq {seq} < self ack {}, len = {}", self.state, self.ack, buf.len());
@@ -353,24 +353,20 @@ impl Tcb {
             seq = self.ack;
         }
         // A segment starting beyond a closed receive window is dropped for the peer's RTO to resend.
-        if seq != self.ack && self.get_available_read_buffer_size() == 0 {
+        if seq != self.ack && self.get_recv_window_size() == 0 {
             #[rustfmt::skip]
             log::warn!("{:?}: Receive window full, dropping packet seq {seq}, len = {}", self.state, buf.len());
             return false;
         }
         // Bytes past the right edge of the receive window are dropped for the peer to resend.
-        // Bound the sequence-space right edge using bytes already queued for the application.
-        // Out-of-order bytes are accounted for after overlap trimming below; subtracting them
-        // here would incorrectly truncate retransmissions that overlap buffered data.
-        let window = self.read_buffer_size.saturating_sub(self.received.len());
-        let max_len = window.saturating_sub(seq.distance(self.ack) as usize);
+        let max_len = self.get_recv_window_size().saturating_sub(seq.distance(self.ack) as usize);
         let accepted = buf.len() <= max_len && (!buf.is_empty() || max_len > 0);
         buf.truncate(max_len);
         if buf.is_empty() {
             return accepted;
         }
-        // Trim against existing disjoint entries so overlapping segments neither overwrite buffered
-        // data nor double-count sequence space in `get_unordered_packets_total_len`.
+        // Keep the bytes already buffered, and store only the missing ones. The buffered data then
+        // never exceeds the window.
         let end = seq + buf.len() as u32;
         if let Some((&prev_seq, prev_buf)) = self.unordered_packets.range(..seq).next_back() {
             let prev_end = prev_seq + prev_buf.len() as u32;
@@ -421,11 +417,12 @@ impl Tcb {
             false
         }
     }
-    pub(super) fn get_available_read_buffer_size(&self) -> usize {
-        self.read_buffer_size
-            .saturating_sub(self.get_unordered_packets_total_len() + self.received.len())
+    /// The receive window, counted from the next expected byte. Out-of-order bytes already occupy
+    /// positions inside the window. Subtracting them would move its right edge backward.
+    pub(super) fn get_recv_window_size(&self) -> usize {
+        self.read_buffer_size.saturating_sub(self.received.len())
     }
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn get_unordered_packets_total_len(&self) -> usize {
         self.unordered_packets.values().map(|p| p.len()).sum()
     }
@@ -584,14 +581,14 @@ impl Tcb {
 
     /// RFC 9293 §3.10.7.4: returns whether `seq` falls within `[RCV.NXT, RCV.NXT + RCV.WND)`.
     pub(super) fn is_seq_in_recv_window(&self, seq: SeqNum) -> bool {
-        let rcv_wnd = self.get_available_read_buffer_size().min(i32::MAX as usize) as u32;
+        let rcv_wnd = self.get_recv_window_size().min(i32::MAX as usize) as u32;
         rcv_wnd > 0 && seq.0.wrapping_sub(self.ack.0) < rcv_wnd
     }
 
     /// RFC 9293 §3.10.7.4 Table 5: checks whether an incoming segment overlaps the receive window
     /// `[RCV.NXT, RCV.NXT + RCV.WND)`.
     pub(super) fn is_segment_acceptable(&self, seq: SeqNum, seg_len: usize) -> bool {
-        let rcv_wnd = self.get_available_read_buffer_size().min(i32::MAX as usize) as u32;
+        let rcv_wnd = self.get_recv_window_size().min(i32::MAX as usize) as u32;
         if seg_len == 0 {
             if rcv_wnd == 0 {
                 seq == self.ack
@@ -610,11 +607,11 @@ impl Tcb {
         self.send_window
     }
     pub(super) fn get_recv_window(&self) -> u16 {
-        self.get_available_read_buffer_size().try_into().unwrap_or(u16::MAX)
+        self.get_recv_window_size().try_into().unwrap_or(u16::MAX)
     }
     pub(super) fn get_scaled_recv_window(&self) -> u16 {
         // RFC 7323 §2.3: SEG.WND = RCV.WND >> Rcv.Wind.Shift
-        let window = self.get_available_read_buffer_size() >> self.recv_window_shift.unwrap_or(0);
+        let window = self.get_recv_window_size() >> self.recv_window_shift.unwrap_or(0);
         window.try_into().unwrap_or(u16::MAX)
     }
     /// Records the advertised window after scaling. SYN segments carry an unscaled window (RFC 7323
@@ -2006,8 +2003,9 @@ mod tests {
         assert_eq!(usize::from(tcb.get_scaled_recv_window()), buffer >> 5);
         assert!(usize::from(tcb.get_scaled_recv_window()) << 5 < buffer);
 
-        // the advertised window shrinks as the buffer fills
+        // the advertised window shrinks as acknowledged data waits for the reader
         tcb.add_unordered_packet(SeqNum(1000), vec![0; buffer - 1000]);
+        tcb.acknowledge_unordered_packets();
         assert_eq!(usize::from(tcb.get_scaled_recv_window()), 1000 >> 5);
     }
 
@@ -2107,16 +2105,16 @@ mod tests {
         assert!(tcb.add_unordered_packet(SeqNum(1100), long_seg.clone()));
         assert!(tcb.add_unordered_packet(SeqNum(1100), vec![0xAA; 100]));
         assert_eq!(tcb.get_unordered_packets_total_len(), 400);
-        assert_eq!(tcb.get_available_read_buffer_size(), 600);
+        assert_eq!(tcb.get_recv_window_size(), 1000);
 
-        // Overlapping segments at distinct keys never double-count in the receive window.
+        // Overlapping segments at distinct keys do not store duplicate bytes.
         assert!(tcb.add_unordered_packet(SeqNum(1200), vec![0xBB; 200])); // strictly inside [1100, 1500)
         assert_eq!(tcb.get_unordered_packets_total_len(), 400);
         assert!(tcb.add_unordered_packet(SeqNum(1300), vec![0xCC; 300])); // extends to 1600
         assert_eq!(tcb.get_unordered_packets_total_len(), 500);
         assert!(tcb.add_unordered_packet(SeqNum(1050), vec![0xDD; 650])); // spans [1050, 1700)
         assert_eq!(tcb.get_unordered_packets_total_len(), 650);
-        assert_eq!(tcb.get_available_read_buffer_size(), 350);
+        assert_eq!(tcb.get_recv_window_size(), 1000);
 
         // Gap filler [1000, 1050) fits and delivers contiguous data with preserved [1100, 1500).
         assert!(tcb.add_unordered_packet(SeqNum(1000), vec![0xEE; 50]));
