@@ -899,6 +899,7 @@ impl Tcb {
         }
         packet.probed_zero_window = false;
         packet.retransmitted = true;
+        packet.resent = true;
         packet.send_time = tokio::time::Instant::now();
         Some(packet.clone())
     }

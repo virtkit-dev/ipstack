@@ -3163,6 +3163,28 @@ mod tests {
         assert_eq!(stream.tcb.lock().unwrap().get_usable_send_window(), MAX_UNACK - 1000);
     }
 
+    /// The peer closes its window during recovery. When it reopens, the probed segment and the next
+    /// lost one are resent once each.
+    #[tokio::test(start_paused = true)]
+    async fn a_window_reopened_during_recovery_resends_each_segment_once() {
+        let (mut stream, _, mut up_rx, local_seq) = established_offering(&[TcpOptionElement::MaximumSegmentSize(1000)], &[]).await;
+        stream.write_all(&[7; 3000]).await.unwrap();
+        written(&mut up_rx).await;
+        tokio::time::advance(RTO).await;
+        assert_eq!(written(&mut up_rx).await.len(), 1);
+
+        let ack = |window| peer_segment(1001, local_seq + 1000, TcpFlags::ACK, window, &[]);
+        stream.stream_sender().send(ack(0)).unwrap();
+        assert!(written(&mut up_rx).await.is_empty());
+        let probe = advance(2 * RTO, &mut up_rx).await.expect("no zero-window probe");
+        assert!(probe.payload.unwrap_or_default().is_empty());
+
+        stream.stream_sender().send(ack(u16::MAX)).unwrap();
+        let resent = written(&mut up_rx).await;
+        let offsets: Vec<_> = resent.iter().map(|p| tcp_header_of(p).sequence_number - local_seq).collect();
+        assert_eq!(offsets, [1000, 2000]);
+    }
+
     /// Data segments, window updates and keepalives do not count as duplicate ACKs. The third
     /// duplicate ACK triggers one retransmission. Without timestamps, the retransmitted segment gives no
     /// round-trip sample, so the current backoff stays in place (RFC 5681 §3.2, RFC 6298 §3).
