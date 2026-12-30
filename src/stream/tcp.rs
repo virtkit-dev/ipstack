@@ -1166,7 +1166,9 @@ async fn tcp_main_logic_loop(
                 if flags.contains(TcpFlags::FIN) {
                     write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, None, None)?;
                     write_notify.wake();
-                } else if flags == TcpFlags::ACK || (flags == (TcpFlags::ACK | TcpFlags::PSH) && payload.is_empty()) {
+                } else {
+                    // Every segment that gets here carries an ACK. Handle it regardless of the
+                    // other flags, such as ECE.
                     handle_ack_packet(&up_packet_sender, &mut tcb, network_tuple, pkt_type, incoming_ack, &write_notify)?;
                 }
             }
@@ -1182,9 +1184,7 @@ async fn tcp_main_logic_loop(
                     log::trace!("{network_tuple} {state:?}: Received final ACK, transitioned to {new_state:?}");
                     break;
                 }
-                if tcb.inflight_fin_seq().is_none()
-                    && (flags == TcpFlags::ACK || (flags == (TcpFlags::ACK | TcpFlags::PSH) && payload.is_empty()))
-                {
+                if tcb.inflight_fin_seq().is_none() && !flags.contains(TcpFlags::FIN) {
                     handle_ack_packet(&up_packet_sender, &mut tcb, network_tuple, pkt_type, incoming_ack, &write_notify)?;
                 }
             }
@@ -1296,11 +1296,13 @@ async fn tcp_main_logic_loop(
             }
             tcb.update_send_window_if_newer(tcp_header);
             tcb.reset_unanswered_probes();
-        }
-        // RFC 9293 §3.8.6.1: a peer with a zero receive window may have dropped our FIN or data;
-        // resend it and wake parked writers when the window reopens.
-        if prev_send_window == 0 && tcb.get_send_window() > 0 {
+            // The segment may have freed send space or closed the peer's window. Wake the writer so
+            // it can send more data or start zero-window probes.
             write_notify.wake();
+        }
+        // RFC 9293 §3.8.6.1: a peer with a zero receive window may have dropped our FIN or data. When
+        // the window reopens, resend the FIN or the segment that the stack probed.
+        if prev_send_window == 0 && tcb.get_send_window() > 0 {
             if matches!(tcb.get_state(), TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck)
                 && incoming_ack != tcb.get_seq()
                 && let Some(fin_seq) = tcb.inflight_fin_seq()
@@ -3986,6 +3988,56 @@ mod tests {
         assert!(matches!(Pin::new(&mut stream).poll_shutdown(&mut shutdown_cx), Poll::Ready(Ok(()))));
         assert_eq!(stream.tcb.lock().unwrap().get_state(), TcpState::Closed);
         assert_eq!(destroy_rx.try_recv(), Ok(()));
+    }
+
+    /// After the peer's FIN, any segment that frees send space must wake the writer, whatever its other
+    /// flags and even if it carries data.
+    #[rstest]
+    #[case::ack(TcpFlags::ACK, b"")]
+    #[case::ack_ece(TcpFlags::ACK | TcpFlags::ECE, b"")]
+    #[case::ack_urg(TcpFlags::ACK | TcpFlags::URG, b"")]
+    #[case::ack_with_data(TcpFlags::ACK, b"late")]
+    #[tokio::test(start_paused = true)]
+    async fn an_ack_after_the_peer_fin_wakes_a_blocked_writer(#[case] flags: TcpFlags, #[case] payload: &[u8]) {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        let fin = peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::FIN, 3000, &[]);
+        stream.stream_sender().send(fin).unwrap();
+        written(&mut up_rx).await;
+        let (woken, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(write_until_blocked(&mut stream, &mut cx, 3000), 3000);
+
+        let mut ack = peer_segment(1002, local_seq + 3000, flags, 3000, payload);
+        let TransportHeader::Tcp(header) = &mut ack.transport else {
+            unreachable!()
+        };
+        header.ece = flags.contains(TcpFlags::ECE);
+        stream.stream_sender().send(ack).unwrap();
+        written(&mut up_rx).await;
+        assert!(woken.load(Ordering::SeqCst), "the writer was not woken");
+        assert_eq!(write_until_blocked(&mut stream, &mut cx, 3000), 3000);
+    }
+
+    /// A segment acknowledges everything and closes the window. The writer must wake to start the
+    /// zero-window probes, in case the update that reopens the window is lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_window_closed_after_the_peer_fin_is_probed() {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        let fin = peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::FIN, 3000, &[]);
+        stream.stream_sender().send(fin).unwrap();
+        written(&mut up_rx).await;
+        let (woken, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(write_until_blocked(&mut stream, &mut cx, 3000), 3000);
+
+        let ack = peer_segment(1002, local_seq + 3000, TcpFlags::ACK, 0, b"late");
+        stream.stream_sender().send(ack).unwrap();
+        written(&mut up_rx).await;
+        assert!(woken.load(Ordering::SeqCst), "the writer was not woken");
+        assert_eq!(write_until_blocked(&mut stream, &mut cx, 0), 0);
+        tokio::task::yield_now().await;
+        let probe = advance(RTO, &mut up_rx).await.expect("no zero-window probe");
+        assert_eq!(tcp_header_of(&probe).sequence_number, local_seq + 2999);
     }
 
     /// The session times out even if nobody polls the stream. Reads still return queued data before
