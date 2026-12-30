@@ -2604,7 +2604,7 @@ mod tests {
 
     /// RFC 9293 §3.8.6.1: a sender keeps the data in flight within the peer's window, so the last
     /// segment before the window fills is cut to the room left rather than sent whole.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn segments_stay_inside_the_peers_window() {
         let (mut stream, mut up_rx, local_seq) = established().await;
         stream
@@ -2614,7 +2614,9 @@ mod tests {
         written(&mut up_rx).await;
 
         // More than the window: the write parks once the window is full.
-        let _ = tokio::time::timeout(Duration::from_millis(100), stream.write_all(&[7; 4000])).await;
+        let (_, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        write_until_blocked(&mut stream, &mut cx, 3000);
         let sent: Vec<usize> = written(&mut up_rx)
             .await
             .iter()
