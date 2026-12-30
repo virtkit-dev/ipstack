@@ -823,8 +823,7 @@ impl Tcb {
         let window = self.max_unacked_bytes.min(self.send_window) as usize;
         let window = self.loss_recovery.as_ref().map_or(window, |recovery| recovery.window);
         let window_end = oldest + self.send_window;
-        let on_the_wire = self.inflight_packets.values().filter(|p| !p.sacked && (!p.lost || p.resent));
-        let mut pipe: usize = on_the_wire.map(|p| p.payload.len()).sum();
+        let mut pipe = self.bytes_on_the_wire();
         let mut segments = Vec::new();
         for packet in self.inflight_packets.values_mut().filter(|p| p.lost && !p.resent) {
             pipe += packet.payload.len();
@@ -1088,11 +1087,27 @@ impl Tcb {
         self.inflight_packets.values().collect::<Vec<_>>()
     }
 
-    /// Bytes that can still be sent before reaching the right edge of the peer window or the cap on
-    /// unacknowledged bytes, whichever is nearer. Simplified version: min(cwnd, rwnd) - in flight.
+    /// Number of new bytes that can be sent, within the peer's window and the cap on unacknowledged
+    /// bytes. After a timeout, it is zero while a lost segment still waits to be resent. It then
+    /// stays within the room left in the recovery window.
     pub(super) fn get_usable_send_window(&self) -> u32 {
         let in_flight = self.seq.distance(self.get_last_received_ack());
-        self.max_unacked_bytes.min(self.get_send_window()).saturating_sub(in_flight)
+        let usable = self.max_unacked_bytes.min(self.get_send_window()).saturating_sub(in_flight);
+        let Some(recovery) = &self.loss_recovery else {
+            return usable;
+        };
+        if self.inflight_packets.values().any(|p| p.lost && !p.resent) {
+            return 0;
+        }
+        let room = recovery.window.saturating_sub(self.bytes_on_the_wire());
+        usable.min(room.try_into().unwrap_or(u32::MAX))
+    }
+
+    /// Counts the bytes in transit, without the bytes selectively acknowledged and the lost bytes
+    /// that still wait to be resent.
+    fn bytes_on_the_wire(&self) -> usize {
+        let on_the_wire = self.inflight_packets.values().filter(|p| !p.sacked && (!p.lost || p.resent));
+        on_the_wire.map(|p| p.payload.len()).sum()
     }
 
     pub fn is_send_buffer_full(&self) -> bool {
@@ -1724,6 +1739,26 @@ mod tests {
         tcb.acknowledge(start + 1000, None);
         let resent: Vec<_> = tcb.take_lost_segments().iter().map(|packet| packet.seq.distance(start)).collect();
         assert_eq!(resent, [1000, 2000]);
+    }
+
+    /// Segments that the peer reported do not use the recovery window, and each new write does.
+    #[tokio::test(start_paused = true)]
+    async fn new_data_gets_the_recovery_window_that_reported_segments_leave() {
+        let (mut tcb, start) = sack_tcb_sending(4);
+        tokio::time::advance(RTO).await;
+        assert!(tcb.collect_timed_out_inflight_packet().0.is_some());
+        tcb.acknowledge(start + 1000, None);
+        tcb.update_last_received_ack(start + 1000);
+        assert_eq!(tcb.get_usable_send_window(), 0, "lost segments wait to be resent");
+        assert_eq!(resent_after(&mut tcb, start, &[(2000, 4000)]), [1000]);
+
+        // The window of 2000 bytes holds the segment resent.
+        for left in (0..1000).rev() {
+            assert_eq!(tcb.get_usable_send_window(), left + 1);
+            tcb.add_inflight_packet(vec![1]).unwrap();
+            assert_eq!(tcb.get_usable_send_window(), left);
+        }
+        assert!(tcb.is_send_buffer_full());
     }
 
     /// The echo distinguishes the retransmission from the original, so the RTT sample ends backoff

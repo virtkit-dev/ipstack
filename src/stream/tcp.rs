@@ -3113,6 +3113,56 @@ mod tests {
         assert!(stream.tcb.lock().unwrap().is_inflight_queue_empty());
     }
 
+    /// Writes until the stream blocks and returns the number of bytes accepted, at most `limit`.
+    fn write_until_blocked(stream: &mut IpStackTcpStream, cx: &mut Context<'_>, limit: usize) -> usize {
+        let mut sent = 0;
+        while let Poll::Ready(len) = Pin::new(&mut *stream).poll_write(cx, &vec![8; limit + 1]) {
+            let len = len.unwrap();
+            assert!(len > 0, "a write accepted nothing");
+            sent += len;
+            assert!(sent <= limit, "the stream accepted {sent} bytes, more than {limit}");
+        }
+        sent
+    }
+
+    /// After a timeout, new writes must leave enough room to resend the lost segments.
+    #[tokio::test(start_paused = true)]
+    async fn new_data_waits_until_a_lost_flight_is_resent() {
+        let (mut stream, _, mut up_rx, local_seq) = established_offering(&[TcpOptionElement::MaximumSegmentSize(1000)], &[]).await;
+        stream.write_all(&[7; 4000]).await.unwrap();
+        written(&mut up_rx).await;
+        tokio::time::advance(RTO).await;
+        assert_eq!(written(&mut up_rx).await.len(), 1);
+
+        let (woken, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(write_until_blocked(&mut stream, &mut cx, 0), 0);
+
+        // The recovery window grows to 1900 bytes: the second segment fits, but not the third. New
+        // data must not take the 800 bytes left.
+        stream.stream_sender().send(peer_ack(1001, local_seq + 900)).unwrap();
+        let resent = written(&mut up_rx).await;
+        assert_eq!(resent.len(), 1);
+        assert_eq!(tcp_header_of(&resent[0]).sequence_number, local_seq + 1000);
+        assert_eq!(write_until_blocked(&mut stream, &mut cx, 0), 0);
+        woken.store(false, Ordering::SeqCst);
+
+        stream.stream_sender().send(peer_ack(1001, local_seq + 2000)).unwrap();
+        let resent = written(&mut up_rx).await;
+        let offsets: Vec<_> = resent.iter().map(|p| tcp_header_of(p).sequence_number - local_seq).collect();
+        assert_eq!(offsets, [2000, 3000]);
+
+        // Nothing waits to be resent: new data gets the 1000 bytes left of the 3000.
+        assert!(woken.swap(false, Ordering::SeqCst));
+        assert_eq!(write_until_blocked(&mut stream, &mut cx, 1000), 1000);
+
+        // An ACK for the whole original flight ends the recovery, with new data still in transit.
+        stream.stream_sender().send(peer_ack(1001, local_seq + 4000)).unwrap();
+        written(&mut up_rx).await;
+        assert!(woken.load(Ordering::SeqCst));
+        assert_eq!(stream.tcb.lock().unwrap().get_usable_send_window(), MAX_UNACK - 1000);
+    }
+
     /// Data segments, window updates and keepalives do not count as duplicate ACKs. The third
     /// duplicate ACK triggers one retransmission. Without timestamps, the retransmitted segment gives no
     /// round-trip sample, so the current backoff stays in place (RFC 5681 §3.2, RFC 6298 §3).
