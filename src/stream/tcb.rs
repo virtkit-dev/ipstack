@@ -361,42 +361,37 @@ impl Tcb {
         // Bytes past the right edge of the receive window are dropped for the peer to resend.
         let max_len = self.get_recv_window_size().saturating_sub(seq.distance(self.ack) as usize);
         let accepted = buf.len() <= max_len && (!buf.is_empty() || max_len > 0);
-        buf.truncate(max_len);
+        if buf.len() > max_len {
+            // Release the memory of the bytes dropped: the rest can stay buffered for a long time.
+            buf.truncate(max_len);
+            buf.shrink_to_fit();
+        }
         if buf.is_empty() {
             return accepted;
         }
-        // Keep the bytes already buffered, and store only the missing ones. The buffered data then
-        // never exceeds the window.
+        // Keep the bytes already buffered. Store each incoming byte only if it is missing.
         let end = seq + buf.len() as u32;
-        if let Some((&prev_seq, prev_buf)) = self.unordered_packets.range(..seq).next_back() {
-            let prev_end = prev_seq + prev_buf.len() as u32;
-            if prev_end > seq {
-                if prev_end >= end {
-                    return accepted;
-                }
-                let overlap = prev_end.distance(seq) as usize;
-                buf.drain(..overlap);
-                seq = prev_end;
-            }
-        }
-        while let Some((&next_seq, next_buf)) = self.unordered_packets.range(seq..).next() {
-            if next_seq >= end {
-                break;
-            }
-            let next_end = next_seq + next_buf.len() as u32;
-            if next_seq > seq {
-                let head_len = next_seq.distance(seq) as usize;
-                self.unordered_packets.insert(seq, buf[..head_len].to_vec());
-            }
-            if next_end >= end {
-                return accepted;
-            }
-            let trim = next_end.distance(seq) as usize;
-            buf.drain(..trim);
-            seq = next_end;
-        }
-        if !buf.is_empty() {
+        let mut missing_from = match self.unordered_packets.range(..=seq).next_back() {
+            Some((&start, held)) => seq.max(start + held.len() as u32),
+            None => seq,
+        };
+        if missing_from == seq && self.unordered_packets.range(seq..end).next().is_none() {
             self.unordered_packets.insert(seq, buf);
+            return accepted;
+        }
+        let mut missing = Vec::new();
+        for (&start, held) in self.unordered_packets.range(seq + 1..end) {
+            if missing_from < start {
+                missing.push((missing_from, start));
+            }
+            missing_from = missing_from.max(start + held.len() as u32);
+        }
+        if missing_from < end {
+            missing.push((missing_from, end));
+        }
+        for (from, to) in missing {
+            let bytes = buf[from.distance(seq) as usize..to.distance(seq) as usize].to_vec();
+            self.unordered_packets.insert(from, bytes);
         }
         accepted
     }
@@ -2127,6 +2122,25 @@ mod tests {
         assert_eq!(&data[600..700], &[0xDD; 100]);
         assert_eq!(tcb.ack, SeqNum(1700));
         assert!(tcb.unordered_packets.is_empty());
+    }
+
+    /// A segment that covers many buffered fragments stores exactly the bytes that were missing.
+    #[test]
+    fn a_segment_fills_the_gaps_between_many_fragments() {
+        let mut tcb = window_tcb(u16::MAX, None, 10_000);
+        let data: Vec<u8> = (0..9000).map(|i| (i % 251) as u8).collect();
+        for index in (1..9000).step_by(3) {
+            assert!(tcb.add_unordered_packet(SeqNum(1000 + index as u32), vec![data[index]]));
+        }
+        assert!(tcb.add_unordered_packet(SeqNum(1000), data.clone()));
+        assert_eq!(tcb.get_unordered_packets_total_len(), data.len());
+        assert!(tcb.unordered_packets.values().all(|bytes| bytes.capacity() <= 2));
+        assert_eq!(tcb.consume_unordered_packets(usize::MAX).unwrap(), data);
+
+        // Only the last byte of the window is kept, not the memory of the whole segment.
+        let mut tcb = window_tcb(u16::MAX, None, 10_000);
+        assert!(!tcb.add_unordered_packet(SeqNum(1000 + 9999), vec![1; 1400]));
+        assert!(tcb.unordered_packets[&SeqNum(1000 + 9999)].capacity() < 100);
     }
 
     #[test]
