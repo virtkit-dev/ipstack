@@ -104,7 +104,8 @@ pub(crate) struct Tcb {
     loss_recovery: Option<LossRecovery>,
     /// The peer offered SACK in its SYN, enabling it in both directions (RFC 2018).
     sack_permitted: bool,
-    /// Contiguous ranges beyond gaps, most recently updated first.
+    /// Ranges to report in selective ACKs: the most recently updated first, then others in sequence
+    /// order.
     sack_blocks: Vec<(SeqNum, SeqNum)>,
     /// A timestamp offer in the peer's SYN enables timestamps in both directions.
     timestamps: Option<Timestamps>,
@@ -206,8 +207,8 @@ impl Tcb {
         self.sack_permitted
     }
 
-    /// Report the range containing `seq` first if it still lies beyond a gap. Repeat recent ranges
-    /// in case an earlier ACK was lost (RFC 2018 §4).
+    /// Report the range containing `seq` first if a gap still precedes it. Repeat recent ranges in
+    /// case an earlier ACK was lost (RFC 2018 §4). Fill the blocks left with other buffered ranges.
     pub(super) fn update_sack_blocks(&mut self, seq: SeqNum) {
         if !self.sack_permitted {
             return;
@@ -218,6 +219,14 @@ impl Tcb {
                 && !blocks.contains(&run)
             {
                 blocks.push(run);
+            }
+        }
+        for (&start, &end) in &self.held_ranges {
+            if blocks.len() >= MAX_SACK_BLOCKS {
+                break;
+            }
+            if !blocks.contains(&(start, end)) {
+                blocks.push((start, end));
             }
         }
         blocks.truncate(MAX_SACK_BLOCKS);
@@ -1676,6 +1685,23 @@ mod tests {
         assert_eq!(blocks_after(&mut tcb, 2000, 2100), blocks);
         tcb.accept_timestamps(1);
         assert_eq!(blocks_after(&mut tcb, 2000, 2100), blocks[..3]);
+    }
+
+    /// The fifth range displaces the oldest one from the ACK. Merging two recent ranges makes room for
+    /// the oldest range again.
+    #[test]
+    fn a_displaced_range_is_reported_again_once_a_block_is_free() {
+        let mut tcb = sack_tcb();
+        for start in [2000, 1800, 1600, 1400, 1200] {
+            blocks_after(&mut tcb, start, start + 100);
+        }
+        assert!(!tcb.sack_blocks_to_send().contains(&(SeqNum(2000), SeqNum(2100))));
+        assert_eq!(
+            blocks_after(&mut tcb, 1300, 1400),
+            [(1200, 1500), (1600, 1700), (1800, 1900), (2000, 2100)]
+        );
+        blocks_after(&mut tcb, 1500, 1600);
+        assert_eq!(blocks_after(&mut tcb, 1700, 1800), [(1200, 1900), (2000, 2100)]);
     }
 
     /// A connection with `count` segments of 1000 bytes in flight to a peer with that MSS.
