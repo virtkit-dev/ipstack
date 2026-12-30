@@ -517,8 +517,8 @@ async fn process_upstream_recv<Device: AsyncWrite + Unpin + 'static>(
             packet_bytes.extend_from_slice(&TUN_PROTO_IP6);
         }
     }
-    if up_packet.write_to(packet_bytes).is_err() {
-        log::warn!("to_bytes error");
+    if let Err(err) = up_packet.write_to(packet_bytes) {
+        log::warn!("Failed to serialize an outgoing IP packet: {err}");
         return Ok(());
     }
     device.write_all(packet_bytes).await?;
