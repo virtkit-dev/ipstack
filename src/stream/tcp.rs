@@ -35,7 +35,7 @@ pub struct TcpConfig {
     pub last_ack_max_retries: usize,
     /// Unused; retained for API compatibility. `LAST_ACK` uses `rto` and `max_retransmit_count`.
     pub last_ack_timeout: Duration,
-    /// Unused; retained for API compatibility. `CLOSE_WAIT` remains open until shutdown or drop.
+    /// Unused; retained for API compatibility. `CLOSE_WAIT` lasts until shutdown, abort or drop.
     pub close_wait_timeout: Duration,
     /// Idle timeout since the last packet from the peer. Defaults to 60 seconds.
     /// [`Self::max_retransmit_count`] limits unanswered segments and window probes. The idle
@@ -141,12 +141,13 @@ type TcbPtr = std::sync::Arc<std::sync::Mutex<Tcb>>;
 /// for bidirectional data transfer. It handles TCP state management, flow control,
 /// and retransmission automatically.
 ///
-/// If the connection resets before the stack accepts the peer's FIN, reads deliver all acknowledged
+/// If the peer resets the connection before the stack accepts its FIN, reads deliver all acknowledged
 /// data before returning [`std::io::ErrorKind::ConnectionReset`].
 ///
 /// Shut down the stream to close it with a FIN. Dropping an open stream sends a reset so the peer
 /// can distinguish an abandoned exchange from a complete one. After the peer's FIN, dropping the
-/// stream still sends FIN if all data has been read and acknowledged.
+/// stream sends FIN if the application has read all the data and the peer has acknowledged all the
+/// replies. Call [`IpStackTcpStream::abort`] to send a reset instead.
 ///
 /// # Examples
 ///
@@ -328,6 +329,54 @@ impl IpStackTcpStream {
     pub fn stream_sender(&self) -> PacketSender {
         self.stream_sender.clone()
     }
+
+    /// Resets the connection, and discards unread and unacknowledged data.
+    ///
+    /// For example, call this when an upstream server disconnects before the reply is complete. A FIN
+    /// could make the peer mistake the partial reply for a complete one.
+    ///
+    /// Later writes fail with [`std::io::ErrorKind::BrokenPipe`]. Later reads return end-of-stream if
+    /// the stack already accepted the peer's FIN. Otherwise, they fail with
+    /// [`std::io::ErrorKind::ConnectionReset`]. A pending shutdown completes. Calling this has no effect
+    /// once the connection is closed, or once both sides have closed it (TIME_WAIT).
+    pub fn abort(&mut self) {
+        let nt = self.network_tuple();
+        {
+            let mut tcb = self.tcb.lock().unwrap();
+            let state = tcb.get_state();
+            // In TIME_WAIT, both sides have closed and acknowledged everything.
+            if matches!(state, TcpState::TimeWait | TcpState::Closed) {
+                return;
+            }
+            log::debug!("{nt} {state:?}: [abort] resetting the connection");
+            if let Err(e) = reset_peer(&self.up_packet_sender, nt, &mut tcb) {
+                log::debug!("{nt} {state:?}: [abort] cannot send the reset: {e}");
+            }
+        }
+        while self.data_rx.try_recv().is_ok() {}
+        self.temp_read_buffer = Vec::new();
+        self.shutdown.complete();
+        self.read_notify.wake();
+        self.write_notify.wake();
+        if let Some(notifier) = &self.exit_notifier {
+            // One signal ends the session task.
+            _ = notifier.try_send(());
+        }
+    }
+}
+
+/// Sends a reset to the peer, closes the connection and discards its data. The reset also goes out in
+/// CLOSING and LAST-ACK, because the stack may still wait for an ACK before it sends its FIN.
+fn reset_peer(sender: &PacketSender, nt: NetworkTuple, tcb: &mut Tcb) -> std::io::Result<()> {
+    if tcb.get_state() == TcpState::Listen {
+        // The session task has not run yet. The peer ignores a reset that does not acknowledge its
+        // SYN (RFC 9293 §3.10.7.3).
+        tcb.increase_ack();
+    }
+    let sent = write_packet_to_device(sender, nt, tcb, None, TcpFlags::ACK | TcpFlags::RST, None, None);
+    tcb.abort();
+    tcb.discard_data();
+    sent.map(|_| ())
 }
 
 impl AsyncRead for IpStackTcpStream {
@@ -611,19 +660,18 @@ impl Drop for IpStackTcpStream {
                         TcpState::CloseWait => unread || tcb.get_inflight_packets_total_len() > 0,
                         _ => false,
                     };
-                    let farewell = if abandoned {
-                        let flags = TcpFlags::ACK | TcpFlags::RST;
-                        let reset = write_packet_to_device(&self.up_packet_sender, nt, &tcb, None, flags, None, None);
+                    let farewell = if tcb.get_state() == TcpState::Listen {
+                        // The session task may start on another thread. It must not answer the SYN.
                         tcb.abort();
-                        reset.map(|_| None)
+                        Ok(None)
+                    } else if abandoned {
+                        reset_peer(&self.up_packet_sender, nt, &mut tcb).map(|()| None)
                     } else {
                         send_fin("[drop]", nt, &self.up_packet_sender, &mut tcb)
                     };
                     match farewell {
                         Ok(Some(_)) => DropAction::FinSent,
-                        Ok(_) if matches!(tcb.get_state(), TcpState::Listen | TcpState::SynReceived | TcpState::Closed) => {
-                            DropAction::Abort
-                        }
+                        Ok(_) if matches!(tcb.get_state(), TcpState::SynReceived | TcpState::Closed) => DropAction::Abort,
                         Ok(_) => DropAction::KeepAlive,
                         Err(e) => {
                             log::debug!("{nt} {state:?}: [drop] cannot send the farewell packet: {e}");
@@ -756,6 +804,10 @@ async fn tcp_main_logic_loop(
         let mut tcb = tcb.lock().unwrap();
 
         let state = tcb.get_state();
+        if state == TcpState::Closed {
+            log::debug!("{network_tuple} {state:?}: stream closed before the session began");
+            return Ok(());
+        }
         if state != TcpState::Listen {
             log::warn!("{network_tuple} {state:?}: Invalid TCP state, not in Listen state");
             return Ok::<(), std::io::Error>(());
@@ -3898,6 +3950,150 @@ mod tests {
         let sent = written(&mut up_rx).await;
         assert_eq!(sent.len(), 1);
         assert!(tcp_header_of(&sent[0]).rst);
+    }
+
+    /// The application has read the request and the peer has acknowledged the reply. Dropping the stream
+    /// ends the reply with a FIN, and aborting it sends a reset.
+    #[rstest]
+    #[case::drop(false)]
+    #[case::abort(true)]
+    #[tokio::test(start_paused = true)]
+    async fn abort_resets_a_half_closed_exchange_that_drop_would_finish(#[case] abort: bool) {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        let request = peer_segment(1001, local_seq, TcpFlags::ACK | TcpFlags::FIN, u16::MAX, b"request");
+        stream.stream_sender().send(request).unwrap();
+        written(&mut up_rx).await;
+        stream.read_to_end(&mut Vec::new()).await.unwrap();
+        stream.write_all(b"half a reply").await.unwrap();
+        stream.stream_sender().send(peer_ack(1009, local_seq + 12)).unwrap();
+        written(&mut up_rx).await;
+
+        if abort {
+            stream.abort();
+            assert_eq!(stream.write_all(b"more").await.unwrap_err().kind(), BrokenPipe);
+            assert_eq!(stream.read(&mut [0; 16]).await.unwrap(), 0);
+        }
+        drop(stream);
+        let sent = written(&mut up_rx).await;
+        assert_eq!(sent.len(), 1);
+        let header = tcp_header_of(&sent[0]);
+        assert_eq!((header.rst, header.fin), (abort, !abort));
+        assert_eq!(header.sequence_number, local_seq + 12);
+    }
+
+    /// An abort discards the data in both directions, wakes the blocked writer and ends the session task.
+    /// Neither a packet already queued nor the drop gets another answer.
+    #[rstest]
+    #[case::idle(false)]
+    #[case::packet_queued(true)]
+    #[tokio::test(start_paused = true)]
+    async fn abort_discards_data_and_ends_the_session(#[case] packet_queued: bool) {
+        let (destroy_tx, mut destroy_rx) = tokio::sync::oneshot::channel();
+        let (mut stream, mut up_rx, local_seq) = established_with_destroy(Some(destroy_tx)).await;
+        let segment = |seq, ack, payload: &[u8]| peer_segment(seq, ack, TcpFlags::ACK, u16::MAX, payload);
+        // Leave data in the reader's own buffer, in its channel, in the receive buffer and beyond a gap.
+        stream.stream_sender().send(segment(1001, local_seq, b"unread")).unwrap();
+        stream.read_exact(&mut [0; 2]).await.unwrap();
+        let slots = stream.data_tx.clone();
+        let mut slots = slots.try_reserve_many(slots.capacity()).unwrap();
+        stream.stream_sender().send(segment(1007, local_seq, b"unread")).unwrap();
+        stream.stream_sender().send(segment(2001, local_seq, b"unread")).unwrap();
+        written(&mut up_rx).await;
+        let (woken, waker) = recording_waker();
+        let sent = write_until_blocked(&mut stream, &mut Context::from_waker(&waker), MAX_UNACK as usize);
+        written(&mut up_rx).await;
+        assert!(!woken.load(Ordering::SeqCst));
+        assert!(!stream.temp_read_buffer.is_empty());
+        let buffered = |stream: &IpStackTcpStream| {
+            let tcb = stream.tcb.lock().unwrap();
+            (
+                tcb.received_len(),
+                tcb.get_unordered_packets_total_len(),
+                tcb.get_inflight_packets_total_len(),
+            )
+        };
+        assert_eq!(buffered(&stream), (6, 6, sent));
+        slots.next().unwrap().send(b"unread".to_vec());
+
+        if packet_queued {
+            let ack = local_seq + sent as u32;
+            stream.stream_sender().send(segment(1013, ack, b"more")).unwrap();
+        }
+        stream.abort();
+        assert!(woken.load(Ordering::SeqCst));
+        assert_eq!(buffered(&stream), (0, 0, 0));
+        assert!(stream.temp_read_buffer.is_empty() && stream.data_rx.is_empty());
+        let packets = written(&mut up_rx).await;
+        assert!(packets.len() == 1 && tcp_header_of(&packets[0]).rst);
+        assert_eq!(destroy_rx.try_recv(), Ok(()), "the session task is still running");
+        drop(slots);
+        assert_eq!(stream.read(&mut [0; 16]).await.unwrap_err().kind(), ConnectionReset);
+
+        stream.abort();
+        drop(stream);
+        assert!(written(&mut up_rx).await.is_empty(), "a closed connection sent another packet");
+    }
+
+    /// The application gives up before the session task answers the SYN. An abort refuses the
+    /// connection: the peer accepts the reset only if it acknowledges the SYN. A drop leaves the SYN
+    /// unanswered, and the peer retries.
+    #[rstest]
+    #[case::drop(false)]
+    #[case::abort(true)]
+    #[tokio::test(start_paused = true)]
+    async fn giving_up_before_the_syn_ack(#[case] abort: bool) {
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
+        let (destroy_tx, mut destroy_rx) = tokio::sync::oneshot::channel();
+        let mut syn = TcpHeader::new(12345, 80, 1000, u16::MAX);
+        syn.syn = true;
+        let (peer, local) = (PEER.parse().unwrap(), LOCAL.parse().unwrap());
+        let config = Arc::new(TcpConfig::default());
+        let mut stream = IpStackTcpStream::new(peer, local, syn, 0, up_tx, 1500, Some(destroy_tx), config).unwrap();
+        if abort {
+            stream.abort();
+        }
+        drop(stream);
+        let sent = written(&mut up_rx).await;
+        assert_eq!(sent.len(), usize::from(abort));
+        for packet in &sent {
+            let header = tcp_header_of(packet);
+            assert!(header.rst && header.ack && !header.syn);
+            assert_eq!(header.acknowledgment_number, 1001);
+        }
+        assert!(!matches!(
+            destroy_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// An abort wakes the blocked reader, completes a pending shutdown and resets the peer, even if data
+    /// in transit still delays the FIN.
+    #[rstest]
+    #[case::fin_sent(b"")]
+    #[case::fin_delayed(b"unacknowledged")]
+    #[tokio::test(start_paused = true)]
+    async fn abort_ends_a_pending_shutdown(#[case] in_flight: &[u8]) {
+        let (mut stream, mut up_rx, _) = established().await;
+        stream.write_all(in_flight).await.unwrap();
+        let (read_woken, read_waker) = recording_waker();
+        let mut storage = [0; 16];
+        let mut read = tokio::io::ReadBuf::new(&mut storage);
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut Context::from_waker(&read_waker), &mut read)
+                .is_pending()
+        );
+        let (woken, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        let fin_sent = written(&mut up_rx).await.iter().any(|p| tcp_header_of(p).fin);
+        assert_eq!(fin_sent, in_flight.is_empty());
+
+        stream.abort();
+        assert!(woken.load(Ordering::SeqCst) && read_woken.load(Ordering::SeqCst));
+        assert!(matches!(Pin::new(&mut stream).poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
+        let sent = written(&mut up_rx).await;
+        assert!(sent.len() == 1 && tcp_header_of(&sent[0]).rst);
     }
 
     #[tokio::test(start_paused = true)]

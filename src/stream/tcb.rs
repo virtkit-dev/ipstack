@@ -521,6 +521,16 @@ impl Tcb {
         self.received = VecDeque::new();
     }
 
+    /// Discards unread received data, outstanding data to the peer and the recovery state.
+    pub(super) fn discard_data(&mut self) {
+        self.discard_received();
+        self.unordered_packets.clear();
+        self.held_ranges.clear();
+        self.sack_blocks.clear();
+        self.inflight_packets.clear();
+        self.loss_recovery = None;
+    }
+
     /// Number of acknowledged bytes still waiting for handoff to the reader.
     pub(super) fn received_len(&self) -> usize {
         self.received.len()
